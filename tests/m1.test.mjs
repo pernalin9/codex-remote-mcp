@@ -95,9 +95,9 @@ test("fork_from initializes regular and full-access writes with their respective
 test("native desktop queue inherits settings and accepts pending and active turns",async t=>{
   const {desktopQueue}=await fixture("desktop-queue");
   const {createReviewer}=await fixture("app-server-client");
-  const {projectPath}=await fixture("projects");
+  const {resolveProjectPath}=await fixture("projects");
   const {resetCodexServers}=await fixture("stdio");
-  const cwd=projectPath("Other"),other=projectPath("Picsort");
+  const cwd=await resolveProjectPath("Other"),other=await resolveProjectPath("Picsort");
   const home=fs.mkdtempSync(path.join(cwd,"queue-home-"));
   const sessions=path.join(home,"sessions");
   fs.mkdirSync(sessions);
@@ -328,13 +328,13 @@ test("repo CLI add/list/remove is visible to a running project catalog",async t=
   fs.mkdirSync(path.join(local,"config"));fs.mkdirSync(path.join(local,"dist"));
   for(const f of ["config","projects","cli-repos","local-lock"])fs.copyFileSync(new URL("../dist/"+f+".js",import.meta.url),path.join(local,"dist",f+".js"));
   const {pathToFileURL}=await import("node:url");
-  const {projectPath,projectCatalog}=await import(pathToFileURL(path.join(local,"dist/projects.js")).href);
+  const {resolveProjectPath,projectCatalog}=await import(pathToFileURL(path.join(local,"dist/projects.js")).href);
   const {execFileSync}=await import("node:child_process");
   const cli=(...a)=>execFileSync(process.execPath,[path.join(local,"dist/cli-repos.js"),...a],{encoding:"utf8"});
   assert.equal(projectCatalog().projects.length,0);
   cli("add","probe",local,"--note","fixture");
-  assert.equal(projectPath("PROBE"),fs.realpathSync.native(local));
-  assert.equal(JSON.parse(cli("list")).probe.note,"fixture");
+  assert.equal(await resolveProjectPath("PROBE"),fs.realpathSync.native(local));
+  assert.equal(JSON.parse(cli("list")).config.probe.note,"fixture");
   cli("remove","probe");assert.equal(projectCatalog().projects.length,0);
 });
 test("stdio reuses an idle process, reloads changed auth, restarts and expires idle leases",async t=>{

@@ -1,4 +1,4 @@
-import { exposedDirectory, projectPath } from "./projects.js";
+import { diskPathKey, exposedDirectory, isProjectlessDirectory, isProjectlessRepo, projectlessThreadDirectory, resolveProjectPath } from "./projects.js";
 import { withAppServer, type Rpc } from "./stdio.js";
 import type { ThreadReadResponse } from "./generated/app-server-schema/v2/ThreadReadResponse";
 import type { ThreadForkResponse } from "./generated/app-server-schema/v2/ThreadForkResponse";
@@ -10,15 +10,11 @@ type ForkSandbox=NonNullable<ThreadForkParams["sandbox"]>;
 const sandboxType={
   "read-only":"readOnly","workspace-write":"workspaceWrite","danger-full-access":"dangerFullAccess"
 } satisfies Record<ForkSandbox,ThreadForkResponse["sandbox"]["type"]>;
-function projectRoot(repo:string) {
-  const cwd=projectPath(repo);
-  if(!cwd) throw new Error("UNKNOWN_REPO");
-  return cwd;
-}
-async function verifiedThread(rpc:Rpc,id:string,cwd:string) {
+async function verifiedThread(rpc:Rpc,id:string,cwd?:string) {
   const {thread}=await rpc.request<ThreadReadResponse>("thread/read",{threadId:id,includeTurns:false});
-  if(!exposedDirectory(thread.cwd,cwd)) throw new Error("THREAD_PROJECT_MISMATCH");
-  return thread;
+  const real=cwd===undefined ? projectlessThreadDirectory(thread.cwd) : exposedDirectory(thread.cwd,cwd) ? cwd : undefined;
+  if(!real)throw Error("THREAD_PROJECT_MISMATCH");
+  return {thread,cwd:real};
 }
 function branchTitle(title:string) {
   const name=title.replace(/^(?:\[(?:gem|gemini|fork)\]\s*)+/i,"").trim();
@@ -26,10 +22,14 @@ function branchTitle(title:string) {
 }
 export function threadManagement(exe:string) {
   return {
-    fork(input:Target & {last_turn_id:string;title:string;sandbox?:ForkSandbox},signal?:AbortSignal,onCreated?:(threadId:string)=>void) {
-      const cwd=projectRoot(input.repo);
-      return withAppServer(exe,cwd,signal,30000,async rpc=>{
-        await verifiedThread(rpc,input.thread_id,cwd);
+    async fork(input:Target & {last_turn_id:string;title:string;sandbox?:ForkSandbox;expectedRoot?:string},signal?:AbortSignal,onCreated?:(threadId:string)=>void) {
+      const projectless=isProjectlessRepo(input.repo);
+      if(projectless && input.sandbox==="danger-full-access")throw Error("FULL_ACCESS_NOT_ALLOWED");
+      const selected=projectless ? undefined : await resolveProjectPath(input.repo);
+      return withAppServer(exe,selected??process.cwd(),signal,30000,async rpc=>{
+        const {cwd}=await verifiedThread(rpc,input.thread_id,selected);
+        if(input.expectedRoot && diskPathKey(cwd)!==diskPathKey(input.expectedRoot))throw Error("THREAD_PROJECT_MISMATCH");
+        if(isProjectlessDirectory(cwd) && input.sandbox==="danger-full-access")throw Error("FULL_ACCESS_NOT_ALLOWED");
         let cursor:string|null=null;
         for (;;) {
           const page:ThreadTurnsListResponse=await rpc.request("thread/turns/list",{
@@ -44,9 +44,10 @@ export function threadManagement(exe:string) {
           cursor=page.nextCursor;
         }
         const sandbox=input.sandbox??"read-only";
-        const approvals=sandbox==="read-only"
+        const approvals=sandbox==="read-only" || isProjectlessDirectory(cwd)
           ? {approvalPolicy:"never"} as const
           : {approvalPolicy:"on-request",approvalsReviewer:"auto_review"} as const;
+        if(projectless && !isProjectlessDirectory(cwd))throw Error("THREAD_PROJECT_MISMATCH");
         const fork=await rpc.request<ThreadForkResponse>("thread/fork",{
           threadId:input.thread_id,lastTurnId:input.last_turn_id,cwd,excludeTurns:true,ephemeral:false,
           sandbox,...approvals,config:{web_search:"cached"}
@@ -67,10 +68,10 @@ export function threadManagement(exe:string) {
         }
       });
     },
-    rename(input:Target & {title:string},signal?:AbortSignal) {
-      const cwd=projectRoot(input.repo);
-      return withAppServer(exe,cwd,signal,15000,async rpc=>{
-        const thread=await verifiedThread(rpc,input.thread_id,cwd);
+    async rename(input:Target & {title:string},signal?:AbortSignal) {
+      const selected=isProjectlessRepo(input.repo) ? undefined : await resolveProjectPath(input.repo);
+      return withAppServer(exe,selected??process.cwd(),signal,15000,async rpc=>{
+        const {thread}=await verifiedThread(rpc,input.thread_id,selected);
         const title=thread.forkedFromId || thread.name?.startsWith("[Gem][Fork] ") ? branchTitle(input.title) : input.title;
         await rpc.request("thread/name/set",{threadId:thread.id,name:title});
         return {thread_id:thread.id,title};

@@ -1,9 +1,10 @@
+import {realpathSync} from "node:fs";
 import {open, readdir, realpath} from "node:fs/promises";
 import {DatabaseSync} from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
-import {exposedDirectory} from "./projects.js";
+import {diskPathKey,exposedDirectory,isProjectlessDirectory,projectlessThreadDirectory} from "./projects.js";
 import {profiles} from "./config.js";
 import {RpcError, withAppServer, type Rpc} from "./stdio.js";
 import type {Review} from "./app-server-client.js";
@@ -11,15 +12,41 @@ import type {ThreadReadResponse} from "./generated/app-server-schema/v2/ThreadRe
 import type {ThreadTurnsListResponse} from "./generated/app-server-schema/v2/ThreadTurnsListResponse";
 
 export const trackingLimitMs=30*60_000;
-export type Delivery={client_id:string;thread_id:string;anchor:string;cwd:string;model:string;started:number};
+export type Delivery={client_id:string;thread_id:string;anchor:string;cwd:string;model:string;started:number;projectless?:boolean};
 type Callbacks={record:(d:Delivery)=>void;phase:(phase:string,turnId?:string)=>void};
-type SandboxPolicy={type?:unknown;network_access?:unknown;networkAccess?:unknown};
+type SandboxPolicy={type?:unknown;network_access?:unknown;networkAccess?:unknown;writable_roots?:unknown;writableRoots?:unknown;exclude_tmpdir_env_var?:unknown;excludeTmpdirEnvVar?:unknown;exclude_slash_tmp?:unknown;excludeSlashTmp?:unknown};
 type PermissionEntry={access?:unknown;path?:{type?:unknown;path?:unknown;value?:{kind?:unknown}}};
 type PermissionProfile={network?:unknown;file_system?:{type?:unknown;entries?:unknown}};
 type PermissionSettings=SandboxPolicy & PermissionProfile & {
-  sandbox_policy?:SandboxPolicy;permission_profile?:PermissionProfile;
+  sandbox_policy?:SandboxPolicy;permission_profile?:PermissionProfile;approval_policy?:unknown;approvalPolicy?:unknown;
 };
 type QueuePermissions={readOnly:boolean;networkAccess?:boolean};
+
+function scopedQueuePolicy(settings:PermissionSettings|null|undefined,cwd:string,readOnly:boolean) {
+  if((settings?.approval_policy??settings?.approvalPolicy)!=="never")return false;
+  const profile=settings?.permission_profile??settings;
+  const filesystem=profile?.file_system;
+  const sandbox=settings?.sandbox_policy??settings;
+  const inside=(root:string)=>{
+    if(!path.isAbsolute(root))return false;
+    try{return pathCoversDirectory(cwd,realpathSync.native(root));}catch{return false;}
+  };
+  if(filesystem && filesystem.type!=="restricted")return false;
+  if(sandbox?.type && !["read-only","readOnly","workspace-write","workspaceWrite"].includes(String(sandbox.type)))return false;
+  if(filesystem?.type==="restricted"){
+    if(!Array.isArray(filesystem.entries))return false;
+    if(!filesystem.entries.every((entry:PermissionEntry|null)=>entry &&
+      (entry.access!=="write" || (entry.path?.type==="path" && typeof entry.path.path==="string" &&
+        inside(entry.path.path)))))return false;
+  }else if(!sandbox?.type)return false;
+  if(sandbox?.type==="workspace-write" || sandbox?.type==="workspaceWrite"){
+    const roots=sandbox.writable_roots??sandbox.writableRoots;
+    if(!Array.isArray(roots) || !roots.every(root=>typeof root==="string" && inside(root)))return false;
+    if((sandbox.exclude_tmpdir_env_var??sandbox.excludeTmpdirEnvVar)!==true ||
+      (sandbox.exclude_slash_tmp??sandbox.excludeSlashTmp)!==true)return false;
+  }
+  return readOnly || filesystem?.type==="restricted" || sandbox?.type==="workspace-write" || sandbox?.type==="workspaceWrite";
+}
 
 function pathCoversDirectory(root:string,cwd:string){
   const stripNamespace=(value:string)=>value.replace(/^\\\\\?\\UNC\\/i,"\\\\").replace(/^\\\\\?\\/,"");
@@ -36,7 +63,7 @@ function pathCoversDirectory(root:string,cwd:string){
   return relative!==".." && !relative.startsWith("../") && !path.posix.isAbsolute(relative);
 }
 
-export function parseQueuePermissions(raw:unknown,cwd:string):QueuePermissions{
+export function parseQueuePermissions(raw:unknown,cwd:string,isolation=false):QueuePermissions & {scoped?:boolean}{
   const settings=raw as PermissionSettings|null|undefined;
   const sandbox=settings?.sandbox_policy??settings;
   const profile=settings?.permission_profile??settings;
@@ -52,10 +79,10 @@ export function parseQueuePermissions(raw:unknown,cwd:string):QueuePermissions{
   const managedNetwork=profile?.network==="restricted"?false:profile?.network==="enabled"?true:undefined;
   // Either format can carry an explicit restriction when both are present.
   const networkAccess=legacyNetwork===false || managedNetwork===false ? false : legacyNetwork===true ? true : managedNetwork;
-  return {readOnly,networkAccess};
+  return {readOnly,networkAccess,...(isolation ? {scoped:scopedQueuePolicy(settings,cwd,readOnly)} : {})};
 }
 
-async function rolloutPermissions(home:string,file:string|null|undefined,cwd:string):Promise<QueuePermissions|undefined>{
+async function rolloutPermissions(home:string,file:string|null|undefined,cwd:string,isolation:boolean):Promise<(QueuePermissions & {scoped?:boolean})|undefined>{
   if(!file?.endsWith(".jsonl"))return;
   try{
     const sessions=await realpath(path.join(home,"sessions"));
@@ -77,9 +104,9 @@ async function rolloutPermissions(home:string,file:string|null|undefined,cwd:str
       if(!line.includes('"turn_context"') && !line.includes('"thread_settings_applied"'))continue;
       let entry:{type?:string;payload?:{type?:string;thread_settings?:unknown}};
       try{entry=JSON.parse(line);}catch{continue;}
-      if(entry?.type==="turn_context")return parseQueuePermissions(entry.payload,cwd);
+      if(entry?.type==="turn_context")return parseQueuePermissions(entry.payload,cwd,isolation);
       if(entry?.type==="event_msg" && entry.payload?.type==="thread_settings_applied"){
-        return parseQueuePermissions(entry.payload.thread_settings,cwd);
+        return parseQueuePermissions(entry.payload.thread_settings,cwd,isolation);
       }
     }
   }catch{
@@ -87,7 +114,7 @@ async function rolloutPermissions(home:string,file:string|null|undefined,cwd:str
   }
 }
 
-async function statePermissions(home:string,threadId:string,cwd:string):Promise<QueuePermissions|undefined>{
+async function statePermissions(home:string,threadId:string,cwd:string,isolation:boolean):Promise<(QueuePermissions & {scoped?:boolean})|undefined>{
   try{
     let newest:{name:string;version:bigint}|undefined;
     for(const entry of await readdir(home,{withFileTypes:true})){
@@ -100,16 +127,16 @@ async function statePermissions(home:string,threadId:string,cwd:string):Promise<
     const db=new DatabaseSync(path.join(home,newest.name),{readOnly:true});
     try{
       const row=db.prepare("SELECT sandbox_policy FROM threads WHERE id = ?").get(threadId);
-      if(typeof row?.sandbox_policy==="string")return parseQueuePermissions(JSON.parse(row.sandbox_policy),cwd);
+      if(typeof row?.sandbox_policy==="string")return parseQueuePermissions(JSON.parse(row.sandbox_policy),cwd,isolation);
     }finally{db.close();}
   }catch{
     // Missing or unreadable state leaves the policy unknown.
   }
 }
 
-export async function latestQueuePermissions(file:string|null|undefined,threadId:string,cwd:string){
+export async function latestQueuePermissions(file:string|null|undefined,threadId:string,cwd:string,isolation=false){
   const home=process.env.CODEX_HOME??path.join(os.homedir(),".codex");
-  return (await rolloutPermissions(home,file,cwd))??statePermissions(home,threadId,cwd);
+  return (await rolloutPermissions(home,file,cwd,isolation))??statePermissions(home,threadId,cwd,isolation);
 }
 
 const page=(rpc:Rpc,threadId:string,limit:number,cursor:string|null=null)=>rpc.request<ThreadTurnsListResponse>("thread/turns/list",{
@@ -131,12 +158,20 @@ export function desktopQueue(exe:string){
         const {thread}=await rpc.request<ThreadReadResponse>("thread/read",{threadId,includeTurns:false});
         if(thread.id!==threadId || !exposedDirectory(thread.cwd,cwd))throw Error("THREAD_PROJECT_MISMATCH");
         const latest=(await page(rpc,threadId,1)).data[0];
-        const policy=await latestQueuePermissions(thread.path,threadId,cwd);
+        const projectless=input.projectless || isProjectlessDirectory(cwd);
+        if(projectless){
+          const actual=projectlessThreadDirectory(thread.cwd);
+          if(!actual || diskPathKey(actual)!==diskPathKey(cwd))throw Error("THREAD_PROJECT_MISMATCH");
+        }
+        const policy=await latestQueuePermissions(thread.path,threadId,cwd,projectless);
+        if(projectless && (!policy?.scoped || (input.mode!=="execute" && !policy.readOnly) || input.full_access)){
+          throw Error("QUEUE_NOT_SUBMITTED");
+        }
         if((input.mode==="execute" && policy?.readOnly===true) ||
           (input.network_access===true && policy?.networkAccess===false))throw Error("QUEUE_NOT_SUBMITTED");
         // Verify this CLI actually supports the queue before recording a send.
         await rpc.request("thread/queue/list",{threadId,limit:1});
-        const delivery:Delivery={client_id:id,thread_id:threadId,cwd,model:thread.model||profile.model,anchor:latest?.id??"",started:Date.now()};
+        const delivery:Delivery={client_id:id,thread_id:threadId,cwd,model:thread.model||profile.model,anchor:latest?.id??"",started:Date.now(),...(projectless ? {projectless:true} : {})};
         signal.throwIfAborted();
         // Commit intent before the only send. Loss of the acknowledgement always
         // leads to read-only reconciliation using the same client message ID.
@@ -159,9 +194,14 @@ export function desktopQueue(exe:string){
       // A transport failure may be transient. Reconnect only for reads.
       while(Date.now()<deadline){
         signal.throwIfAborted();
-        if(!exposedDirectory(d.cwd))throw Error("QUEUE_OUTCOME_UNKNOWN");
+        if(!(d.projectless ? isProjectlessDirectory(d.cwd) : exposedDirectory(d.cwd)))throw Error("QUEUE_OUTCOME_UNKNOWN");
         try{
           const result=await withAppServer(exe,d.cwd,signal,Math.max(1,deadline-Date.now()),async rpc=>{
+            if(d.projectless){
+              const {thread}=await rpc.request<ThreadReadResponse>("thread/read",{threadId:d.thread_id,includeTurns:false});
+              const actual=projectlessThreadDirectory(thread.cwd);
+              if(!actual || diskPathKey(actual)!==diskPathKey(d.cwd))throw Error("THREAD_PROJECT_MISMATCH");
+            }
             while(Date.now()<deadline){
               signal.throwIfAborted();
               let cursor:string|null=null;
@@ -185,7 +225,7 @@ export function desktopQueue(exe:string){
           });
           if(result)return result;
         }catch(e){
-          if(signal.aborted || (e instanceof Error && e.message.startsWith("QUEUE_TURN_")))throw e;
+          if(signal.aborted || (e instanceof Error && (e.message.startsWith("QUEUE_TURN_") || e.message==="THREAD_PROJECT_MISMATCH")))throw e;
           await delay(Math.min(2000,Math.max(0,deadline-Date.now())),undefined,{signal});
         }
       }

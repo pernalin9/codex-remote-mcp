@@ -1,6 +1,6 @@
 import {spawn} from "node:child_process";
 import {createHash} from "node:crypto";
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,statSync,writeFileSync} from "node:fs";
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {createInterface} from "node:readline";
@@ -8,7 +8,7 @@ import {setTimeout as delay} from "node:timers/promises";
 import {profiles,readWorkflowRules} from "./config.js";
 import {bridgeHealth,callInstance,verifiedInstance} from "./instance.js";
 import {BridgePreflightError,type BridgeRestartOps,type BridgeRestartResult} from "./jobs.js";
-import {fullAccessProjects,projectCatalog,projectPath} from "./projects.js";
+import {checkProjectDirectories,fullAccessProjects,resolveProjectPath} from "./projects.js";
 import {bridgeChildEnv,projectRoot,sandboxTempDirectory} from "./runtime.js";
 import {withAppServer} from "./stdio.js";
 
@@ -24,10 +24,8 @@ export async function checkPreflight(executable:string,signal:AbortSignal) {
   console.info("config");
   readWorkflowRules();
   profiles();
-  const cwd=projectPath();
-  if(!cwd || !projectCatalog().projects.every(project=>statSync(project.path).isDirectory())){
-    throw new Error("Invalid preflight project catalog.");
-  }
+  const cwd=await resolveProjectPath();
+  if(checkProjectDirectories().level==="FAIL")throw new Error("Invalid preflight project catalog.");
   fullAccessProjects();
   sandboxTempDirectory();
   console.info("codex");

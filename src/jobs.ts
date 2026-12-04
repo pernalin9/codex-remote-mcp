@@ -3,7 +3,7 @@ import {randomUUID,createHash} from "node:crypto";
 import {realpathSync} from "node:fs";
 import {setTimeout as delay} from "node:timers/promises";
 import {ReviewError,type Reviewer,type Review} from "./app-server-client.js";
-import {directoryKey,diskPathKey,projectCatalog,projectPath} from "./projects.js";
+import {directoryKey,diskPathKey,isProjectlessDirectory,isProjectlessRepo,PROJECTLESS_REPO,projectCatalog,resolveProjectPath,selectedProject} from "./projects.js";
 import {resetCodexServers} from "./stdio.js";
 import {attachments,resolveLocalImages} from "./file-ops.js";
 
@@ -15,7 +15,7 @@ function repoForRoot(root:string) {
   for(const project of projectCatalog().projects) {
     try {if(directoryKey(project.path)===diskPathKey(root))return project.name;} catch {continue;}
   }
-  return null;
+  return isProjectlessDirectory(root) ? PROJECTLESS_REPO : null;
 }
 const partial="任务已中断，可能存在部分未完成修改。请先核对仓库现状。";
 const signature=(fields:unknown[])=>createHash("sha256").update(JSON.stringify(fields)).digest("hex");
@@ -26,6 +26,7 @@ export class Jobs {
   private draining=false;
   private stopping=false;
   constructor(private db:DatabaseSync,private run:Reviewer,private fork?:ThreadManagement["fork"]){
+    db.function("project_root_key",{deterministic:true},root=>typeof root==="string" ? diskPathKey(root) : null);
     db.exec("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, thread TEXT, root TEXT, mode TEXT,status TEXT,started INTEGER,ended INTEGER,idem TEXT UNIQUE, fingerprint TEXT,signature TEXT,result TEXT NOT NULL)");
     db.exec("CREATE TABLE IF NOT EXISTS job_metadata(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,repo TEXT,profile TEXT,thread_action TEXT,model_used TEXT)");
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS active_thread ON jobs(thread) WHERE status='running'; CREATE UNIQUE INDEX IF NOT EXISTS writer ON jobs(root) WHERE status='running' AND mode='execute'");
@@ -61,13 +62,14 @@ export class Jobs {
     return {phase:r.status==="running"?"starting":r.status,last_activity_at:r.ended??r.started,...metadata,job_id:id,thread_id:metadata?.thread_action==="new_ephemeral"?null:r.thread,status:r.status,mode:r.mode,elapsed_ms:(r.ended??Date.now())-r.started,...result};
   }
   list(limit:number,thread?:string,repo?:string){
-    const root=repo?projectPath(repo):undefined;
-    if(repo && !root) throw Error("UNKNOWN_REPO");
-    const key=root ? diskPathKey(root) : null;
-    return this.db.prepare("SELECT jobs.id AS job_id,CASE WHEN m.thread_action='new_ephemeral' THEN NULL ELSE thread END AS thread_id,m.repo,m.profile,m.thread_action,COALESCE(json_extract(result,'$.model_used'),m.model_used) AS model_used,mode,status,started,COALESCE(json_extract(result,'$.phase'),CASE WHEN status='running' THEN 'starting' ELSE status END) AS phase, COALESCE(ended,json_extract(result,'$.last_activity_at'),started) AS last_activity_at FROM jobs LEFT JOIN job_metadata m ON m.id=jobs.id WHERE (? IS NULL OR thread=?) AND (? IS NULL OR root=?) ORDER BY started DESC LIMIT ?").all(thread??null,thread??null,key,key,limit);
+    const projectless=Boolean(repo && isProjectlessRepo(repo));
+    const root=repo && !projectless ? selectedProject(repo)?.path : undefined;
+    if(repo && !root && !projectless) throw Error("UNKNOWN_REPO");
+    const key=root ? directoryKey(root) : null;
+    return this.db.prepare("SELECT jobs.id AS job_id,CASE WHEN m.thread_action='new_ephemeral' THEN NULL ELSE thread END AS thread_id,m.repo,m.profile,m.thread_action,COALESCE(json_extract(result,'$.model_used'),m.model_used) AS model_used,mode,status,started,COALESCE(json_extract(result,'$.phase'),CASE WHEN status='running' THEN 'starting' ELSE status END) AS phase, COALESCE(ended,json_extract(result,'$.last_activity_at'),started) AS last_activity_at FROM jobs LEFT JOIN job_metadata m ON m.id=jobs.id WHERE (? IS NULL OR thread=?) AND (CASE WHEN ? THEN m.repo=? ELSE (? IS NULL OR project_root_key(root)=?) END) ORDER BY started DESC LIMIT ?").all(thread??null,thread??null,Number(projectless),PROJECTLESS_REPO,key,key,limit);
   }
   assertFree(root:string,id=""){
-    if(this.db.prepare("SELECT id FROM jobs WHERE status='running' AND mode='execute' AND root=? AND id<>?").get(directoryKey(root),id))throw Error("REPO_BUSY");
+    if(this.db.prepare("SELECT id FROM jobs WHERE status='running' AND mode='execute' AND project_root_key(root)=? AND id<>?").get(directoryKey(root),id))throw Error("REPO_BUSY");
   }
   assertMutable(){
     if(this.draining || this.stopping)throw Error("SERVER_RESTARTING");
@@ -92,10 +94,26 @@ export class Jobs {
     if(branch && (mode!=="execute" || !input.repo || input.thread_id || input.title || !this.fork))throw Error("INVALID_FORK_REQUEST");
     if(input.ephemeral && (mode!=="review" || input.thread_id))throw Error("EPHEMERAL_REQUIRES_NEW_REVIEW");
     this.assertAccepting();
-    let root=projectPath(input.repo);
-    if(!root)throw Error("UNKNOWN_REPO");
+    const catalog=projectCatalog();
+    const virtual=Boolean(input.repo && isProjectlessRepo(input.repo,catalog));
     const thread=input.thread_id??null;
     const fullAccess=mode==="execute" && input.full_access===true;
+    if(virtual && fullAccess)throw Error("FULL_ACCESS_NOT_ALLOWED");
+    if(virtual && !thread && !branch)throw Error("PROJECTLESS_REQUIRES_THREAD");
+    const lookupThread=virtual ? thread??branch?.thread_id :
+      !input.repo && catalog.mode==="all" ? thread : null;
+    let boundThreadRoot=false;
+    let root:string;
+    if(lookupThread && this.run.resolveThreadRoot){
+      root=await this.run.resolveThreadRoot(process.cwd(),lookupThread,false,virtual);
+      boundThreadRoot=true;
+    }else{
+      if(virtual)throw Error("THREAD_ROOT_UNAVAILABLE");
+      root=await resolveProjectPath(input.repo);
+    }
+    const projectless=virtual || isProjectlessDirectory(root,catalog);
+    if(projectless && fullAccess)throw Error("FULL_ACCESS_NOT_ALLOWED");
+    this.assertAccepting();
     if(fullAccess){
       if(!this.run.authorizeFullAccess)throw Error("FULL_ACCESS_NOT_ALLOWED");
       root=await this.run.authorizeFullAccess(root,thread,Boolean(input.repo));
@@ -103,7 +121,7 @@ export class Jobs {
     }
     let imageIdentity:Review["imageIdentity"];
     if(input.local_images?.length){
-      if(thread && !fullAccess){
+      if(thread && !fullAccess && !boundThreadRoot){
         if(!this.run.resolveThreadRoot)throw Error("THREAD_ROOT_UNAVAILABLE");
         root=await this.run.resolveThreadRoot(root,thread,Boolean(input.repo));
         this.assertAccepting();
@@ -142,10 +160,10 @@ export class Jobs {
       }
     }
     if(thread && this.db.prepare("SELECT id FROM jobs WHERE status='running' AND thread=?").get(thread))throw Error("THREAD_BUSY");
-    const known=!thread||Boolean(input.repo)||Boolean(imageIdentity)||fullAccess;
+    const known=!thread||Boolean(input.repo)||Boolean(imageIdentity)||fullAccess||boundThreadRoot;
     if(mode==="execute" && known)this.assertFree(root);
     const action=branch?"fork":thread?"resume":input.ephemeral?"new_ephemeral":"new_persistent";
-    const repo=known?repoForRoot(root):null;
+    const repo=virtual ? PROJECTLESS_REPO : known ? repoForRoot(root) : null;
     this.db.exec("BEGIN");
     try {
       this.db.prepare("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(id,thread,known?rootKey:null,mode,"running",start,null,key,fp,sig,'{"steps_completed":0}');
@@ -153,7 +171,7 @@ export class Jobs {
       this.db.exec("COMMIT");
     } catch (err) {this.db.exec("ROLLBACK");throw err;}
     const controller=new AbortController();
-    const done=this.perform(id,mode,{...input,imageIdentity},root,controller.signal,queueEligible).finally(()=>this.live.delete(id));
+    const done=this.perform(id,mode,{...input,imageIdentity,boundThreadRoot,projectless},root,controller.signal,queueEligible).finally(()=>this.live.delete(id));
     this.live.set(id,{controller,done});
     return this.get(id,input.wait_seconds??20);
   }
@@ -186,7 +204,7 @@ export class Jobs {
     try{
       if(input.fork_from && input.repo && this.fork){
         const branch=await this.fork({
-          repo:input.repo,...input.fork_from,sandbox:input.full_access?"danger-full-access":"workspace-write"
+          repo:input.repo,...input.fork_from,expectedRoot:input.boundThreadRoot ? root : undefined,sandbox:input.full_access?"danger-full-access":"workspace-write"
         },signal,child=>claim(root,child));
         thread=branch.thread_id;
         if("warning" in branch)forkWarning=branch.warning;
@@ -196,7 +214,7 @@ export class Jobs {
         try{
           const r=await this.run({...input,workspaceRoot:root,mode,thread_id:input.ephemeral?undefined:thread,claim,recordModel,activity,sideEffect:()=>{mutated=true;}},signal);
           thread=r.thread_id;
-          out={turn_id:r.turn_id??turnId,final_response:r.final_response,truncated:r.truncated,title:r.title,model_used:r.model_used,attached_files:attachments(root,r.final_response)};
+          out={turn_id:r.turn_id??turnId,final_response:r.final_response,truncated:r.truncated,title:r.title,model_used:r.model_used,attached_files:input.projectless && !isProjectlessDirectory(root) ? [] : attachments(root,r.final_response)};
           status="completed";break;
         }catch(e){
           if(e instanceof ReviewError)thread=e.thread_id??thread;
@@ -239,7 +257,7 @@ export class Jobs {
     let status="completed",out:Record<string,unknown>;
     try{
       const result=await this.run.queue!.track(d,signal,(p,t)=>this.saveQueuePhase(id,d,p,t));
-      out={...result,attached_files:attachments(d.cwd,result.final_response)};
+      out={...result,attached_files:d.projectless && !isProjectlessDirectory(d.cwd) ? [] : attachments(d.cwd,result.final_response)};
     }catch(error){
       // The next service process resumes this same read-only tracker.
       if(this.stopping && signal.aborted)return;

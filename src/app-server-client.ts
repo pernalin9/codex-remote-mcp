@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { RpcError, withAppServer, withTurnServer, type Rpc } from "./stdio.js";
 import { profiles } from "./config.js";
 import { desktopQueue } from "./desktop-queue.js";
-import { projectPath, exposedDirectory, directoryKey, fullAccessProjects } from "./projects.js";
+import { resolveProjectPath, exposedDirectory, directoryKey, fullAccessProjects, isProjectlessDirectory, isProjectlessRepo, projectlessThreadDirectory, diskPathKey } from "./projects.js";
 import { sandboxTempDirectory } from "./runtime.js";
 import { fileError, resolveLocalImages } from "./file-ops.js";
 import type { ThreadStartParams } from "./generated/app-server-schema/v2/ThreadStartParams";
@@ -30,6 +30,8 @@ export interface Review {
   full_access?:boolean;
   autoReview?:boolean;
   workspaceRoot?:string;
+  boundThreadRoot?:boolean;
+  projectless?:boolean;
   imageIdentity?:ImageIdentity[];
   claim?:(cwd:string,thread?:string)=>void;
   recordModel?:(model:string)=>void;
@@ -39,7 +41,7 @@ export interface Review {
 interface Result { turn_id?:string; cwd?:string; model_used?:string; thread_id: string; title?: string; final_response: string; truncated: boolean }
 export type Reviewer = ((input: Review, signal?: AbortSignal) => Promise<Result>) & {
   queue?:ReturnType<typeof desktopQueue>;
-  resolveThreadRoot?:(cwd:string,threadId:string,explicitRepo:boolean)=>Promise<string>;
+  resolveThreadRoot?:(cwd:string,threadId:string,explicitRepo:boolean,projectless?:boolean)=>Promise<string>;
   authorizeFullAccess?:(cwd:string,threadId:string|null,explicitRepo:boolean)=>Promise<string>;
 };
 
@@ -49,12 +51,17 @@ export class ReviewError extends Error {
 
 export function createReviewer(executable: string): Reviewer {
   const run:Reviewer = async (input, signal) => {
-    const cwd = input.workspaceRoot ?? projectPath(input.repo);
-    if (!cwd) throw new ReviewError("UNKNOWN_REPO");
+    if(!input.workspaceRoot && input.repo && isProjectlessRepo(input.repo)){
+      if(input.full_access)throw new ReviewError("FULL_ACCESS_NOT_ALLOWED");
+      if(!input.thread_id)throw new ReviewError("PROJECTLESS_REQUIRES_THREAD");
+      const cwd=await resolveThreadRoot(process.cwd(),input.thread_id,false,true);
+      return review(executable,cwd,{...input,boundThreadRoot:true,projectless:true},signal);
+    }
+    const cwd = input.workspaceRoot ?? await resolveProjectPath(input.repo);
     return review(executable,cwd,input,signal);
   };
-  const resolveThreadRoot:NonNullable<Reviewer["resolveThreadRoot"]>=(cwd,threadId,explicitRepo)=>
-    withAppServer(executable,cwd,undefined,10000,rpc=>readThreadRoot(rpc,threadId,explicitRepo?cwd:undefined));
+  const resolveThreadRoot:NonNullable<Reviewer["resolveThreadRoot"]>=(cwd,threadId,explicitRepo,projectless)=>
+    withAppServer(executable,cwd,undefined,10000,rpc=>readThreadRoot(rpc,threadId,explicitRepo?cwd:undefined,projectless));
   run.resolveThreadRoot=resolveThreadRoot;
   run.queue=desktopQueue(executable);
   run.authorizeFullAccess=async(cwd,threadId,explicitRepo)=>{
@@ -66,15 +73,20 @@ export function createReviewer(executable: string): Reviewer {
 }
 
 function assertFullAccess(cwd:string) {
-  if(!exposedDirectory(cwd) || !fullAccessProjects().allowed.has(directoryKey(cwd))) {
+  if(isProjectlessDirectory(cwd) || !exposedDirectory(cwd) || !fullAccessProjects().allowed.has(directoryKey(cwd))) {
     throw new ReviewError("FULL_ACCESS_NOT_ALLOWED");
   }
 }
 
-async function readThreadRoot(rpc:Rpc,threadId:string,selected?:string){
+async function readThreadRoot(rpc:Rpc,threadId:string,selected?:string,projectless=false){
   const {thread}=await rpc.request<{thread:{cwd:string}}>("thread/read",{threadId,includeTurns:false});
-  if (!exposedDirectory(thread.cwd,selected)) throw new ReviewError("THREAD_PROJECT_MISMATCH",threadId);
-  return realpathSync.native(thread.cwd);
+  let actual:string|undefined;
+  if(projectless)actual=projectlessThreadDirectory(thread.cwd);
+  else try{actual=realpathSync.native(thread.cwd);}catch{}
+  if(!actual || (selected ? diskPathKey(actual)!==diskPathKey(selected) : !projectless && !exposedDirectory(actual))){
+    throw new ReviewError("THREAD_PROJECT_MISMATCH",threadId);
+  }
+  return actual;
 }
 
 async function review(executable: string, cwd: string, input: Review, signal?: AbortSignal): Promise<Result> {
@@ -83,7 +95,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
   if (!Object.hasOwn(config,key)) throw new ReviewError("UNKNOWN_PROFILE");
   const model=input.model_override??config[key].model, effort=input.reasoning_effort??config[key].reasoningEffort;
   const write=input.mode==="execute";
-  const autoReview=write || input.autoReview===true;
+  let autoReview=write || input.autoReview===true;
   const full=write && input.full_access===true;
   const sandboxTmp=write && !full ? sandboxTempDirectory() : undefined;
   let actualModel=model;
@@ -144,13 +156,18 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
       else if(currentTurn)handle(msg);
     });
     try {
+      if (input.thread_id) {
+        const selected=input.boundThreadRoot || input.repo || input.imageIdentity || full && input.workspaceRoot ? cwd : undefined;
+        cwd=await readThreadRoot(rpc,input.thread_id,selected,input.projectless);
+      }
+      const projectless=input.projectless || isProjectlessDirectory(cwd);
+      if(projectless && full)throw new ReviewError("FULL_ACCESS_NOT_ALLOWED",threadId);
+      if(projectless && !threadId && input.projectless)throw new ReviewError("PROJECTLESS_REQUIRES_THREAD");
+      if(full)assertFullAccess(cwd);
+      if(projectless)autoReview=false;
       const approvals = autoReview
         ? {approvalPolicy:"on-request", approvalsReviewer:"auto_review"} as const
         : {approvalPolicy:"never"} as const;
-      if (input.thread_id) {
-        cwd=await readThreadRoot(rpc,input.thread_id,input.repo || input.imageIdentity || full && input.workspaceRoot ? cwd : undefined);
-      }
-      if(full)assertFullAccess(cwd);
       const cwdKey=directoryKey(cwd);
       const options = {model,config:{web_search:"cached"},sandbox:full?"danger-full-access":write?"workspace-write":"read-only",...approvals} as const;
       let images:ReturnType<typeof resolveLocalImages>=[];
@@ -189,6 +206,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
       input.recordModel?.(actualModel);
       earlyNotices=[];
       if(full)assertFullAccess(cwd);
+      if(projectless && !isProjectlessDirectory(cwd))throw new ReviewError("THREAD_PROJECT_MISMATCH",threadId);
       const networkAccess=Boolean(input.network_access);
       const start = await request<{turn:{id:string}}>("turn/start",{
         threadId,cwd,model,effort,...approvals,

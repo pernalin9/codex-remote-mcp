@@ -24,8 +24,10 @@
 ## 其余特性
 
 - **按任务选档**：按探查、编码、评审、深度架构分别匹配对应模型与推理强度，可在配置中自定义。
-- **热加载与远程自重启**：修改协作规则、模型档位或项目白名单后热加载生效；升级代码后支持远程重启桥接，隔离预检未通过时旧服务保持在线。
-- **分层安全边界**：仅监听本机回环地址，通过 OAuth 一次性短码完成绑定；默认只读与工作区沙箱隔离，终端联网按需开启，全权限模式仅限白名单项目且须当轮授权。
+- **热加载与远程自重启**：修改协作规则、模型档位或项目配置后热加载生效；升级代码后支持远程重启桥接，隔离预检未通过时旧服务保持在线。
+- **项目发现**：`config/repos.json` 的 `all` 模式从 Codex App SQLite 热同步全部项目，每个项目取首个有效根目录，`repos` 可补充目录或覆盖项目名、简称和备注。可切换为 `allowlist`，仅开放手动项目。Windows 的 `wsl$` 和 `wsl.localhost` 路径等价，访问 WSL 项目时可按需唤醒发行版。
+- **无项目会话**：`all` 模式可用 `无项目` 查看和续接 Codex App 的隔离会话。仅匹配 `[desktop].projectlessWorkspaceRoot`（默认 `~/Documents/Codex`）的真实子目录。该入口禁止目录浏览、文件工具访问、新建会话和 `full_access`。
+- **分层安全边界**：仅监听本机回环地址，通过 OAuth 一次性短码完成绑定；默认只读与工作区沙箱隔离，终端联网按需开启，全权限模式仅限 `.env` 中 `ALLOW_FULL_ACCESS_REPOS` 显式列出的项目且须当轮授权。
 - **长任务与多模态支持**：支持异步长轮询、幂等防重复执行，以及读取仓库内本地图片。
 
 ---
@@ -79,7 +81,9 @@ npm run ctl -- restart         # 重启本地服务（修改 .env 后使用）
 npm run ctl -- status          # 查看运行状态与健康检查
 npm run ctl -- logs            # 查看最近服务日志
 npm run doctor                 # 环境体检（Node、CLI、登录态、端口与配置）
-npm run repo -- list           # 管理暴露的本地项目白名单（list / add / remove）
+npm run repo -- list           # 查看手动配置和生效目录
+npm run repo -- mode           # 查看当前模式
+npm run repo -- mode all       # 切换为 all，也可指定 allowlist
 ```
 
 ---

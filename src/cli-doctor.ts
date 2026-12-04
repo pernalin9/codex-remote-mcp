@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { profiles, readWorkflowRules } from "./config.js";
 import { bridgeHealth } from "./instance.js";
-import { fullAccessProjects, parseCatalog, repoLabel } from "./projects.js";
+import { checkProjectDirectories, fullAccessProjects, projectCatalog } from "./projects.js";
 import { bridgePort, codexExecutable, dataDirectory, loadBridgeEnv, projectRoot, publicOrigin } from "./runtime.js";
 import { withAppServer } from "./stdio.js";
 import type { GetAccountResponse } from "./generated/app-server-schema/v2/GetAccountResponse";
@@ -115,17 +115,16 @@ check(".env",()=>{
   return loaded?"Project file loaded and settings validated.":"No project file; using environment and defaults.";
 },"Check the project .env, PORT, PUBLIC_BASE_URL and optional static OAuth settings.");
 check("Data directory",dataAccess,"Check CODEX_BRIDGE_DATA_DIR and read/write access to its directory or parent.");
-check("config/repos.json",()=>{
-  const {projects,byName}=parseCatalog(readFileSync(path.join(projectRoot,"config","repos.json"),"utf8"));
-  if(!projects.length || process.env.DEFAULT_REPO!==undefined && !byName.has(repoLabel(process.env.DEFAULT_REPO))){
-    throw new Error("no default project");
-  }
-  for(const project of projects){
-    if(!statSync(project.path).isDirectory())throw new Error("project path is not a directory");
-    accessSync(project.path,constants.R_OK|constants.X_OK);
-  }
-  return projects.length+" readable project directories.";
-},"Fill config/repos.json with readable absolute project directories and check DEFAULT_REPO.");
+try{
+  const catalog=projectCatalog();
+  const {level,unavailable,defaultAvailable}=checkProjectDirectories(catalog);
+  report(level,"config/repos.json",
+    `Mode: ${catalog.mode}. Manual: ${catalog.manualCount}. Automatically discovered: ${catalog.discoveredCount} (${catalog.automaticCount} added). `+
+    `Unavailable directories: ${unavailable}.`+(defaultAvailable?"":" Default project unavailable; check DEFAULT_REPO."));
+  if(catalog.warning)report("WARN","config/repos.json",catalog.warning);
+}catch{
+  report("FAIL","config/repos.json","Check the project configuration format and absolute paths.");
+}
 try {
   const {allowed,unknown}=fullAccessProjects();
   const enabled=[...allowed.values()].map(name=>JSON.stringify(name)).join(", ") || "none";

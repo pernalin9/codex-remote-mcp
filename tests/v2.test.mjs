@@ -58,8 +58,9 @@ function runtimeFixture(t) {
 
 function fakeAppServer() {
   const cwd = process.cwd();
-  const home = path.dirname(cwd);
-  const {target,threadId} = JSON.parse(fs.readFileSync(path.join(home,"rpc.json"),"utf8"));
+  let home=path.dirname(cwd);
+  while(!fs.existsSync(path.join(home,"rpc.json")) && path.dirname(home)!==home)home=path.dirname(home);
+  const {target,threadId,listPages,threadRoots} = JSON.parse(fs.readFileSync(path.join(home,"rpc.json"),"utf8"));
   const user = (text,id) => ({type:"userMessage",id,content:[{type:"text",text}]});
   const agent = (text,id,phase) => ({type:"agentMessage",id,text,phase});
   const history = [
@@ -75,15 +76,23 @@ function fakeAppServer() {
     fs.appendFileSync(path.join(home,"requests.jsonl"),JSON.stringify({cwd,temp:[process.env.TEMP,process.env.TMP,process.env.TMPDIR],...req})+"\n");
     const reply = result => report({id:req.id,result});
     switch(req.method) {
+      case "thread/list": {
+        const i=Number(req.params.cursor??0);
+        const data=listPages?.[i]??[];
+        const dirs=req.params.cwd;
+        const filtered=dirs ? data.filter(t=>dirs.includes(t.cwd)) : data;
+        reply({data:filtered,nextCursor:listPages?.[i+1] ? String(i+1) : null});
+        break;
+      }
       case "thread/read":
-        reply({thread:{cwd:target,id:threadId,name:"fixture",turns:req.params.includeTurns ? history : []}});
+        reply({thread:{cwd:threadRoots?.[req.params.threadId]??target,id:req.params.threadId,name:"fixture",turns:req.params.includeTurns ? history : []}});
         break;
       case "thread/turns/list":
         reply(req.params.cursor ? {data:[history[0]],nextCursor:null}
           : {data:[history[1]],nextCursor:"older"});
         break;
       case "thread/fork":
-        reply({thread:{id:threadId,cwd:target,name:null},sandbox:{type:{
+        reply({thread:{id:threadId,cwd:req.params.cwd??target,name:null},sandbox:{type:{
           "read-only":"readOnly","workspace-write":"workspaceWrite","danger-full-access":"dangerFullAccess"
         }[req.params.sandbox]}});
         break;
@@ -830,20 +839,20 @@ test("legacy job keys and filters remain compatible, and repo CLI recovers a sta
   assert.equal((await jobs.submit("execute",args)).job_id,"legacy");
   assert.equal((await jobs.submit("execute",{...args,idempotency_key:"legacy-key"})).job_id,"legacy");
 
-  const {projectPath}=await f.module("projects");
+  const {resolveProjectPath}=await f.module("projects");
   const env={...process.env,DEFAULT_REPO:" ALIAS "};
   assert.equal(execFileSync(process.execPath,["--input-type=module","-e",
-    "import {projectPath} from "+JSON.stringify(pathToFileURL(path.join(f.dist,"projects.js")).href)+"; console.log(projectPath());"
+    "import {resolveProjectPath} from "+JSON.stringify(pathToFileURL(path.join(f.dist,"projects.js")).href)+"; console.log(await resolveProjectPath());"
   ],{env,encoding:"utf8"}).trim(),real);
-  assert.equal(projectPath("alias"),real);
+  assert.equal(await resolveProjectPath("alias"),real);
   const lock=f.repos+".lock";
   fs.writeFileSync(lock,"");fs.utimesSync(lock,1,1);
   const cli=(...args)=>execFileSync(process.execPath,[path.join(f.dist,"cli-repos.js"),...args],{encoding:"utf8"});
   cli("add"," New ",f.target);
-  assert.ok(Object.hasOwn(JSON.parse(cli("list")),"New"));
+  assert.ok(Object.hasOwn(JSON.parse(cli("list")).config,"New"));
   cli("remove"," NEW ");
   assert.equal(fs.existsSync(lock),false);
-  assert.equal(projectPath("NEW"),undefined);
+  await assert.rejects(resolveProjectPath("NEW"),/UNKNOWN_REPO/);
 });
 
 test("startup uses project .env and a data directory lock prevents a second recovery",async t=>{
@@ -911,4 +920,112 @@ test("POSIX app-server shutdown times out and signals its owned process group",{
     /APP_SERVER_TIMEOUT/);
   assert.ok(fs.existsSync(path.join(f.home,"parent-term")));
   assert.ok(fs.existsSync(path.join(f.home,"child-term")));
+});
+
+test("projectless threads are discoverable and operate only inside their existing isolated workspace",async t=>{
+  const f=runtimeFixture(t);
+  const initial=process.cwd(), oldHome=process.env.CODEX_HOME;
+  process.chdir(f.fallback);
+  const home=path.join(f.home,"codex-home");
+  process.env.CODEX_HOME=home;
+  const root=path.join(f.home,"isolated");
+  const child=path.join(root,"session");
+  const escape=path.join(root,"escape");
+  const realTarget=path.join(f.home,"Other");
+  for(const dir of [home,root,child,realTarget])fs.mkdirSync(dir);
+  t.after(()=>{
+    if(oldHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=oldHome;
+  });
+  f.cleanups.push(()=>process.chdir(initial));
+  fs.symlinkSync(realTarget,escape,"junction");
+  fs.copyFileSync(path.join(f.fallback,"app-server"),path.join(child,"app-server"));
+  const toml=path.join(home,"config.toml");
+  fs.writeFileSync(toml,`[desktop]
+projectlessWorkspaceRoot = ${JSON.stringify(root)} # local
+`);
+  const configure=mode=>fs.writeFileSync(f.repos,JSON.stringify({mode,repos:{Target:f.target}}));
+  configure("all");
+  const makeThread=(id,cwd)=>({id,cwd,name:id,status:{type:"idle"},updatedAt:1790000000});
+  fs.writeFileSync(path.join(f.home,"rpc.json"),JSON.stringify({
+    target:child,threadId,threadRoots:{bad:escape,root},
+    listPages:[[makeThread("escape",escape),makeThread("parent",root),makeThread("real",f.target)],
+      [makeThread(threadId,child)], [makeThread("ignored",realTarget)], [makeThread("page4",child)]]
+  }));
+  const {resetCodexServers}=await f.module("stdio");
+  f.cleanups.push(resetCodexServers);
+  const projects=await f.module("projects");
+  assert.equal(projects.projectlessWorkspaceRoot(),fs.realpathSync.native(root));
+  assert.ok(projects.isProjectlessDirectory(child));
+  assert.equal(projects.isProjectlessDirectory(root),false);
+  assert.equal(projects.isProjectlessDirectory(escape),false);
+  fs.writeFileSync(toml,`[desktop]
+projectless_workspace_root = '${root}'
+`);
+  assert.equal(projects.projectlessWorkspaceRoot(),fs.realpathSync.native(root));
+  await assert.rejects(projects.resolveProjectPath("无项目"),/PROJECTLESS_NOT_BROWSABLE/);
+  const {createGetProject,createStart}=await f.module("start");
+  const getProject=createGetProject(process.execPath);
+  const start=createStart(process.execPath);
+  const listing=await start({include_rules:false});
+  assert.deepEqual(listing.repos.map(p=>p.name),["Target"]);
+  assert.deepEqual(listing.recent_threads.map(x=>x.repo),["Target","无项目"]);
+  assert.equal((await start({repo:"projectless",include_rules:false})).recent_threads.length,1);
+  const recent=await getProject({repo:"无项目"});
+  assert.equal(recent.name,"无项目");
+  assert.equal(recent.recent_threads[0].thread_id,threadId);
+  const full=await getProject({repo:"无项目",thread_id:threadId,offset:2});
+  assert.equal(full.messages[0].text,"rst");
+  const outline=await getProject({repo:"无项目",thread_id:threadId,view:"outline"});
+  assert.equal(outline.next_cursor,"older");
+  for(const bad of ["bad","root"])await assert.rejects(getProject({repo:"无项目",thread_id:bad}),/THREAD_PROJECT_MISMATCH/);
+
+  const {parseQueuePermissions}=await f.module("desktop-queue");
+  const isolatedPolicy={approval_policy:"never",sandbox_policy:{type:"workspaceWrite",
+    writableRoots:[child],excludeTmpdirEnvVar:true,excludeSlashTmp:true}};
+  assert.equal(parseQueuePermissions(isolatedPolicy,child,true).scoped,true);
+  assert.equal(parseQueuePermissions({...isolatedPolicy,approval_policy:"on-request"},child,true).scoped,false);
+  assert.equal(parseQueuePermissions({...isolatedPolicy,sandbox_policy:{type:"dangerFullAccess"}},child,true).scoped,false);
+  assert.equal(parseQueuePermissions({...isolatedPolicy,sandbox_policy:{...isolatedPolicy.sandbox_policy,writableRoots:[root]}},child,true).scoped,false);
+  const {createReviewer}=await f.module("app-server-client");
+  const {Jobs}=await f.module("jobs");
+  const {threadManagement}=await f.module("thread-management");
+  const {registerTools}=await f.module("tools");
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const manage=threadManagement(process.execPath);
+  const jobs=new Jobs(db,createReviewer(process.execPath),manage.fork);
+  const callbacks=new Map();
+  registerTools({registerTool(name,_config,callback){callbacks.set(name,callback);}},jobs,start,true,getProject,manage);
+  for(const tool of ["repo_list_files","repo_read_file","repo_write_file"]){
+    const response=await callbacks.get(tool)({repo:"无项目",relative_path:"app-server",filename:"test",content:"test"});
+    assert.equal(JSON.parse(response.content[0].text).error,"PROJECTLESS_NOT_BROWSABLE");
+  }
+  for(const mode of ["review","execute"]){
+    await assert.rejects(jobs.submit(mode,{repo:"无项目",prompt:"new"}),/PROJECTLESS_REQUIRES_THREAD/);
+  }
+  for(const repo of [undefined,"无项目"]){
+    await assert.rejects(jobs.submit("execute",{repo,thread_id:threadId,prompt:"full",full_access:true}),/FULL_ACCESS_NOT_ALLOWED/);
+    const result=await jobs.submit("review",{repo,thread_id:threadId,prompt:"resume",wait_seconds:5,autoReview:true});
+    assert.equal(result.final_response,"final text");
+    assert.equal(result.repo,"无项目");
+  }
+  const forked=await jobs.submit("execute",{repo:"无项目",fork_from:{thread_id:threadId,last_turn_id:"new",title:"branch"},prompt:"work",wait_seconds:5});
+  assert.equal(forked.status,"completed");
+  assert.equal(jobs.list(10,undefined,"projectless").length,3);
+  assert.equal((await manage.rename({repo:"无项目",thread_id:threadId,title:"renamed"})).title,"renamed");
+  assert.equal((await manage.fork({repo:"无项目",thread_id:threadId,last_turn_id:"new",title:"branch"})).title,"[Gem][Fork] branch");
+  for(const bad of ["bad","root"]){
+    await assert.rejects(manage.rename({repo:"无项目",thread_id:bad,title:"no"}),/THREAD_PROJECT_MISMATCH/);
+    await assert.rejects(jobs.submit("review",{repo:"无项目",thread_id:bad,prompt:"no"}),/THREAD_PROJECT_MISMATCH/);
+  }
+  const requests=fs.readFileSync(f.log,"utf8").trim().split("\n").map(JSON.parse);
+  const sandboxed=requests.filter(r=>["thread/fork","thread/resume","turn/start"].includes(r.method));
+  assert.ok(sandboxed.length>=3);
+  assert.ok(sandboxed.every(r=>projects.directoryKey(r.params.cwd)===projects.directoryKey(child) && r.params.approvalPolicy==="never"));
+  assert.ok(requests.filter(r=>r.method==="thread/list").every(r=>r.params.cwd===undefined));
+
+  configure("allowlist");
+  assert.equal((await start({include_rules:false})).recent_threads.some(x=>x.repo==="无项目"),false);
+  await assert.rejects(getProject({repo:"无项目",thread_id:threadId}),/UNKNOWN_REPO/);
+  await assert.rejects(manage.fork({repo:"无项目",thread_id:threadId,last_turn_id:"new",title:"no"}),/UNKNOWN_REPO/);
 });

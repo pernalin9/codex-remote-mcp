@@ -19,10 +19,14 @@
 
 ### 1. 个性化配置文件
 - **`config/profiles.json`**（本地忽略）：定义 `default`、`coding`、`probe`、`review`、`deep_review` 五个语义档位。部署时由 Codex 基于账号真实 `model/list` 推荐组合，基准推荐支持代际自动替换。
-- **`config/repos.json`**（本地忽略）：白名单声明允许 Gemini 访问的本地项目目录、简称与备注；`.env` 中的 `DEFAULT_REPO` 指定未提及项目时的默认归属。
+- **`config/repos.json`**（本地忽略）：使用 `{"mode":"all","repos":{}}` 从 `CODEX_HOME`（默认 `~/.codex`）中最新编号的 Codex App SQLite 自动发现项目，包含 WAL 中的已提交增删。每个项目只取首个有效绝对根路径。同路径保留手动条目及其简称、备注，并吸纳尚未占用的 App 项目名。SQLite 不可用时仅使用手动条目，报告 `CODEX_PROJECTS_UNAVAILABLE`。
+- **访问与默认项目**：`allowlist` 仅使用 `repos` 中的手动条目，旧扁平格式也按白名单模式读取。`.env` 中的 `DEFAULT_REPO` 可指定名称或简称。未设置时优先在手动条目中选「通用」或第一项，无手动条目时才从自动发现列表选择。
+- **无项目会话**：`all` 模式可用 `repo: "无项目"`（或 `projectless`）查看最近会话和历史、续接、重命名或分叉。提供已有 `thread_id` 时也可省略 `repo` 续接。会话目录须为 `CODEX_HOME/config.toml` 中 `[desktop].projectlessWorkspaceRoot`（默认 `~/Documents/Codex`）的真实子目录。该入口不出现在仓库列表，不支持文件工具、新建会话或 `full_access`。只有能确认桌面权限仍符合隔离要求时才提交队列。
+- **项目 CLI**：`npm run repo -- list` 查看当前配置与生效目录，`npm run repo -- mode` 查看模式，`npm run repo -- mode all` 或 `npm run repo -- mode allowlist` 切换。用 `add` / `remove` 编辑手动条目。
+- **Windows WSL**：`wsl$`、`wsl.localhost` 和 Windows 命名空间路径在项目匹配时统一处理。项目列表和最近会话查询不会主动启动 WSL。访问项目时可按需唤醒发行版，仍不可达时返回 `REPO_UNAVAILABLE`。
 - **`config/gemini-instructions.md`**（Git 追踪）：系统前置协作规则，随版本自动更新。
 - **`config/user-instructions.md`**（本地忽略）：个人自定义协作规则，可从 [config/user-instructions.example.md](../config/user-instructions.example.md) 复制并按需编辑。服务会在系统规则后自动拼接个人规则，合并上限为 10,000 字符。
-- **`ALLOW_FULL_ACCESS_REPOS`**（`.env` 可选项）：允许按需开启全权限执行的项目白名单，支持用英文或中文逗号分隔项目名或别名，空值禁用；续接任务按线程实际目录校验。
+- **`ALLOW_FULL_ACCESS_REPOS`**（`.env` 可选项）：允许按需开启全权限执行的项目白名单，支持用英文或中文逗号分隔项目名或别名，空值禁用，`all` 模式不会自动授予全权限。续接任务按线程实际目录校验。
 
 ### 2. 热加载、重启、Sync Schema 与 OAuth 续期
 - **热加载**：修改 `config/gemini-instructions.md`、`config/user-instructions.md`、`config/repos.json`、`config/profiles.json` **无需重启、无需重连**，在 Gemini 聊天里重新触发一次 `codex_start` 即可生效。
@@ -59,7 +63,7 @@
 | `codex_cancel_task` / `codex_restart_server` | 中止指定运行中任务 / 默认重置 Codex `app-server`。传 `scope="bridge"` 会排空任务并隔离预检，发送受理响应后才重启桥接并重载 `.env`。重试同一次请求时沿用 `idempotency_key` |
 | `repo_list_files` / `repo_read_file` / `repo_write_file` | 安全枚举目录 / 按行或关键词读纯文本（含 UTF-16 支持与敏感黑名单拦截） / 在 `.ai-handoff/` 内原子写入交接文件 |
 
-普通文本续接默认启用桌面队列兜底。桥接先尝试正常续接，遇桌面写锁时可追加到白名单仓库的原会话，沿用其模型、推理强度与权限，已有待处理消息也可继续排队。只有在可读的最新会话设置明确为只读而本次要求写入，或明确离线而本次要求联网时，才拒绝该次队列提交。指定模型或推理强度、带本地图片或启用全访问的请求跳过队列。需要严格固定本轮设置时传 `allow_queue=false`，受限只读 OAuth 客户端无法使用队列。建议续接时传稳定的 `idempotency_key`，按同一 `job_id` 查询进度。桥接按客户端消息 ID 查回原轮次，前 30 秒每 2 秒查一次，此后每 5 秒查一次，最多跟踪 30 分钟，重启后恢复跟踪。取消跟踪、超时或回执不明时，桌面仍可能执行。收到 `CHECK_ORIGINAL_THREAD` 时应核对原会话，收到 `QUEUE_NOT_SUBMITTED` 时可按任务类型分叉。
+普通文本续接默认启用桌面队列兜底。桥接先尝试正常续接，遇桌面写锁时可追加到已开放项目的原会话，沿用其模型、推理强度与权限，已有待处理消息也可继续排队。只有在可读的最新会话设置明确为只读而本次要求写入，或明确离线而本次要求联网时，才拒绝该次队列提交。指定模型或推理强度、带本地图片或启用全访问的请求跳过队列。需要严格固定本轮设置时传 `allow_queue=false`，受限只读 OAuth 客户端无法使用队列。建议续接时传稳定的 `idempotency_key`，按同一 `job_id` 查询进度。桥接按客户端消息 ID 查回原轮次，前 30 秒每 2 秒查一次，此后每 5 秒查一次，最多跟踪 30 分钟，重启后恢复跟踪。取消跟踪、超时或回执不明时，桌面仍可能执行。收到 `CHECK_ORIGINAL_THREAD` 时应核对原会话，收到 `QUEUE_NOT_SUBMITTED` 时可按任务类型分叉。
 
 ---
 

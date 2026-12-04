@@ -1,9 +1,9 @@
 import path from "node:path";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { profiles, rules } from "./config.js";
-import { directoryKey, exposedDirectory, projectCatalog, repoLabel } from "./projects.js";
+import { directoryKey, exposedDirectory, isProjectlessDirectory, isProjectlessRepo, PROJECTLESS_REPO, projectCatalog, projectlessWorkspaceRoot, repoLabel, resolveProjectPath, wslPathVariants } from "./projects.js";
 import { withAppServer, type Rpc } from "./stdio.js";
 import type { GetAccountResponse } from "./generated/app-server-schema/v2/GetAccountResponse";
 import type { ThreadListParams } from "./generated/app-server-schema/v2/ThreadListParams";
@@ -18,36 +18,54 @@ import type { ThreadItem } from "./generated/app-server-schema/v2/ThreadItem";
 interface StartInput {repo?:string;include_rules?:boolean}
 type Summary = {thread_id:string;title:string|null;repo:string;status:string;updated_at:string};
 const runFile = promisify(execFile);
-type Project = ReturnType<typeof projectCatalog>["projects"][number];
+type Catalog = ReturnType<typeof projectCatalog>;
+type Project = Catalog["projects"][number];
 
-async function recentThreads(rpc:Pick<Rpc,"request">,projects:Project[],limit:number):Promise<Summary[]> {
-  if (!projects.length) return [];
+async function recentThreads(rpc:Pick<Rpc,"request">,projects:Project[],limit:number,catalog:Catalog,includeProjectless=false):Promise<Summary[]> {
+  const isolationRoot=includeProjectless && catalog.mode==="all" ? projectlessWorkspaceRoot() : undefined;
   const roots = new Map<string,string>();
   const dirs = new Set<string>();
   for (const project of projects) {
     const dir=path.resolve(project.path);
     try {
       const real=realpathSync.native(dir);
-      roots.set(directoryKey(real),project.name);
-      dirs.add(dir);
-      dirs.add(real);
-      if(process.platform==="win32"){
-        dirs.add(path.toNamespacedPath(dir));
-        dirs.add(path.toNamespacedPath(real));
+      if(!statSync(real).isDirectory())continue;
+      const key=directoryKey(real);
+      if(!roots.has(key))roots.set(key,project.name);
+      for(const form of [dir,real]){
+        dirs.add(form);
+        if(process.platform==="win32"){
+          for(const variant of [form,...wslPathVariants(form)]){
+            dirs.add(variant);
+            dirs.add(path.toNamespacedPath(variant));
+          }
+        }
       }
     } catch {continue;}
   }
-  if(!dirs.size)return [];
-  const {data}=await rpc.request<ThreadListResponse>("thread/list",{
-    cwd:[...dirs],sortKey:"updated_at",sortDirection:"desc",limit,useStateDbOnly:true,
-    sourceKinds:["cli","vscode","exec","appServer","unknown"]
-  } satisfies ThreadListParams);
-  return data.flatMap(t=>{
-    let repo:string|undefined;
-    try{repo=roots.get(directoryKey(t.cwd));}catch{return [];}
-    return repo ? [{thread_id:t.id,title:t.name?.slice(0,200) ?? null,repo,status:t.status.type,
-      updated_at:new Date(t.updatedAt*1000).toISOString()}] : [];
-  }).slice(0,limit);
+  if(!dirs.size && !isolationRoot)return [];
+  const results:Summary[]=[];
+  const seen=new Set<string>();
+  let cursor:string|null=null;
+  for(let page=0;page<(isolationRoot ? 3 : 1);page++){
+    const batch:ThreadListResponse=await rpc.request("thread/list",{
+      ...(isolationRoot ? {cursor} : {cwd:[...dirs]}),
+      sortKey:"updated_at",sortDirection:"desc",limit:isolationRoot ? 50 : limit,useStateDbOnly:true,
+      sourceKinds:["cli","vscode","exec","appServer","unknown"]
+    } satisfies ThreadListParams);
+    for(const t of batch.data){
+      const repo=roots.get(directoryKey(t.cwd)) ??
+        (isolationRoot && isProjectlessDirectory(t.cwd,catalog,isolationRoot) ? PROJECTLESS_REPO : undefined);
+      if(!repo || seen.has(t.id))continue;
+      results.push({thread_id:t.id,title:t.name?.slice(0,200) ?? null,repo,status:t.status.type,
+        updated_at:new Date(t.updatedAt*1000).toISOString()});
+      seen.add(t.id);
+      if(results.length===limit)return results;
+    }
+    if(!batch.nextCursor || batch.nextCursor===cursor)break;
+    cursor=batch.nextCursor;
+  }
+  return results;
 }
 
 type MessageItem=Extract<ThreadItem,{type:"userMessage"|"agentMessage"}>;
@@ -108,16 +126,19 @@ interface ProjectInput {
 }
 export function createGetProject(executable:string) {
   return async ({repo,limit=20,thread_id,view="full",cursor,offset=0,last_turns,anchor_turn_id}:ProjectInput,signal?:AbortSignal)=>{
-    const project=projectCatalog().byName.get(repoLabel(repo));
-    if (!project) throw new Error("UNKNOWN_REPO");
+    const catalog=projectCatalog();
+    const projectless=isProjectlessRepo(repo,catalog);
+    const project=catalog.byName.get(repoLabel(repo));
+    if (!project && !projectless) throw new Error("UNKNOWN_REPO");
     if ((view==="outline" && (!thread_id || offset || last_turns || anchor_turn_id)) ||
       (cursor!==undefined && view!=="outline"))throw new Error("INVALID_PROJECT_VIEW");
-    const {name,aliases,note}=project;
+    const {name,aliases,note}=project ?? {name:PROJECTLESS_REPO,aliases:[],note:"Codex App 无项目隔离会话（仅支持按会话查看与续接）"};
+    const cwd=projectless ? process.cwd() : await resolveProjectPath(repo);
     if (thread_id) {
-      return withAppServer(executable,project.path,signal,30000,async rpc=>{
+      return withAppServer(executable,cwd,signal,30000,async rpc=>{
         const read=(includeTurns:boolean)=>rpc.request<ThreadReadResponse>("thread/read",{threadId:thread_id,includeTurns});
         const check=(record:ThreadReadResponse)=>{
-          if (!exposedDirectory(record.thread.cwd,project.path)) throw new Error("THREAD_PROJECT_MISMATCH");
+          if (!(projectless ? isProjectlessDirectory(record.thread.cwd) : exposedDirectory(record.thread.cwd,cwd))) throw new Error("THREAD_PROJECT_MISMATCH");
         };
         const metadata=await read(false);
         check(metadata);
@@ -152,16 +173,18 @@ export function createGetProject(executable:string) {
     }
     const warnings:string[]=[];
     const recent_threads=await withAppServer(executable,process.cwd(),signal,10000,
-      rpc=>recentThreads(rpc,[project],limit)).catch(()=>{warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
+      rpc=>recentThreads(rpc,project ? [{...project,path:cwd}] : [],limit,catalog,projectless)).catch(()=>{warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
     return {name,aliases,note,recent_threads,warnings};
   };
 }
 export type ProjectTool = ReturnType<typeof createGetProject>;
 export function createStart(executable:string) {
   return async (input:StartInput,signal?:AbortSignal) => {
-    const {projects,byName} = projectCatalog();
+    const catalog=projectCatalog();
+    const {projects,byName,warning}=catalog;
+    const projectless=input.repo!==undefined && isProjectlessRepo(input.repo,catalog);
     const selected = input.repo === undefined ? undefined : byName.get(repoLabel(input.repo));
-    if (input.repo !== undefined && !selected) throw new Error("UNKNOWN_REPO");
+    if (input.repo !== undefined && !selected && !projectless) throw new Error("UNKNOWN_REPO");
     const result = {
       ...(input.include_rules === false ? {} : {workflow_rules:rules()}),
       repos:projects.map(({name,aliases,note})=>({name,aliases,note})),
@@ -171,7 +194,7 @@ export function createStart(executable:string) {
         cli_version:null as string|null,app_server:"unavailable",
         account:null as {type:string;plan?:string}|null
       },
-      warnings:[] as string[]
+      warnings:(warning ? [warning] : []) as string[]
     };
     const version = runFile(executable,["--version"],{windowsHide:true,timeout:4000,maxBuffer:4096,signal})
       .then(({stdout})=>{result.runtime.cli_version=/\bcodex-cli\s+([\w.+-]+)/.exec(stdout)?.[1] ?? null;})
@@ -182,7 +205,7 @@ export function createStart(executable:string) {
         const account = request<GetAccountResponse>("account/read",{refreshToken:false}).then(({account:a})=>{
           result.runtime.account=a ? {type:a.type,...(a.type==="chatgpt"?{plan:a.planType}:{})} : {type:"signed_out"};
         }).catch(()=>{result.warnings.push("ACCOUNT_UNAVAILABLE");});
-        result.recent_threads=await recentThreads({request},selected ? [selected] : projects,selected ? 10 : 5)
+        result.recent_threads=await recentThreads({request},projectless ? [] : selected ? [selected] : projects,input.repo ? 10 : 5,catalog,!selected)
           .catch(()=>{result.warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
         await account;
       });

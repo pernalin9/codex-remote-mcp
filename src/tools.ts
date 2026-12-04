@@ -3,7 +3,7 @@ import type {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
 import {z} from "zod";
 import {BridgePreflightError,Jobs} from "./jobs.js";
 import {fileError,listFiles,readFile,writeFile} from "./file-ops.js";
-import {projectPath} from "./projects.js";
+import {resolveProjectPath} from "./projects.js";
 import type {StartTool,ProjectTool} from "./start.js";
 const str=z.string().trim().min(1).max(512);
 const wait=(max:number)=>z.number().int().min(0).max(max).default(20)
@@ -27,7 +27,6 @@ function safe<T>(fn:()=>T|Promise<T>){
 function annotations(title:string,readOnlyHint:boolean,destructiveHint=false,idempotentHint=readOnlyHint,openWorldHint=false){
   return {title,readOnlyHint,destructiveHint,idempotentHint,openWorldHint};
 }
-function root(repo:string){const value=projectPath(repo);if(!value)throw Error("UNKNOWN_REPO");return value;}
 export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:boolean,getProject:ProjectTool,manage:ThreadManagement,
   restartBridge?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>){
   const input={
@@ -105,7 +104,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       limit:z.number().int().min(1).max(300).default(100).describe("最多返回的条目数，默认 100。达到扫描或响应预算时也会标记 truncated。"),
       filter:str.optional().describe("匹配仓库相对路径的大小写不敏感子串，例如 .ts。")
     },annotations:annotations("浏览项目目录",true)
-  },a=>safe(()=>listFiles(root(a.repo),a)));
+  },a=>safe(async()=>listFiles(await resolveProjectPath(a.repo),a)));
   server.registerTool("repo_read_file",{description:"在指定项目按行或关键词读取文本。",inputSchema:{
     repo:repoName,
     relative_path:str.describe("相对仓库根的文本文件路径。"),
@@ -115,14 +114,14 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
     context_lines:z.number().int().min(0).max(20).optional().describe("搜索结果每处命中前后的上下文行数，默认各 5 行。"),
     with_line_numbers:z.boolean().optional().describe("默认在返回文本中附行号。传 false 省略行号。"),
     max_chars:z.number().int().min(1).max(40000).optional().describe("返回文本的字符上限，默认 20000，最多 40000。")
-  },annotations:annotations("读取文件",true)},a=>safe(()=>readFile(root(a.repo),a)));
+  },annotations:annotations("读取文件",true)},a=>safe(async()=>readFile(await resolveProjectPath(a.repo),a)));
   server.registerTool("repo_write_file",{description:"原子写入项目 .ai-handoff 内的 UTF-8 文件。",inputSchema:{
     repo:repoName,
     filename:str.describe("相对仓库 .ai-handoff/ 的文件路径，可含子目录。"),
     content:z.string().max(1048576).describe("要保存的文本，使用 UTF-8，最多 1 MiB。"),
     overwrite:z.boolean().default(true).describe("默认允许覆盖。传 false 时已有目标会报错。")
-  },annotations:annotations("写入交接文件",true,true,false)},a=>safe(()=>{
-    access();jobs.assertMutable();const dir=root(a.repo);jobs.assertFree(dir);return writeFile(dir,a.filename,a.content,a.overwrite);
+  },annotations:annotations("写入交接文件",true,true,false)},a=>safe(async()=>{
+    access();jobs.assertMutable();const dir=await resolveProjectPath(a.repo);jobs.assertMutable();jobs.assertFree(dir);return writeFile(dir,a.filename,a.content,a.overwrite);
   }));
 }
 

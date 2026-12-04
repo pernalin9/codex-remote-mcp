@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import path from "node:path";
 import {createHash,randomUUID} from "node:crypto";
-import {diskPathKey} from "./projects.js";
+import {canonicalDiskPath,diskPathKey} from "./projects.js";
 const maxBytes=5*1024*1024;
 const binaryExtensions=new Set(".pdf .png .jpg .jpeg .webp .gif .ico .xlsx .xls .docx .pptx .zip .7z .tar .gz .exe .dll .so .dylib .wasm .sqlite .db .mp3 .mp4 .mov .ttf .woff .woff2".split(" "));
 function parts(s:string){
@@ -9,9 +9,12 @@ function parts(s:string){
   if(list.some(p=>!p || p==="." || p===".." || /[:*?"<>|\x00-\x1f~]/.test(p) || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.|$)/i.test(p))) throw Error("invalid_path");
   return list;
 }
+function relativeToRoot(root:string,target:string) {
+  return path.relative(canonicalDiskPath(root),canonicalDiskPath(target));
+}
 function checked(root:string,target:string){
   const real=fs.realpathSync.native(target);
-  const rel=path.relative(root,real);
+  const rel=relativeToRoot(root,real);
   if(path.isAbsolute(rel)||rel===".."||rel.startsWith(".."+path.sep))throw Error("invalid_path");
   return real;
 }
@@ -21,7 +24,7 @@ function permitted(rel:string){
 function checkedFile(root:string,relative:string) {
   permitted(relative);
   const real=checked(root,path.join(root,...parts(relative)));
-  permitted(path.relative(root,real));
+  permitted(relativeToRoot(root,real));
   return real;
 }
 
@@ -39,7 +42,7 @@ function withRegularFile<T>(root:string,real:string,limit:number,use:(fd:number,
     check(stat);
     if(stat.dev!==before.dev || stat.ino!==before.ino)throw Error("file_changed");
     const current=checked(root,real);
-    permitted(path.relative(root,current));
+    permitted(relativeToRoot(root,current));
     if(diskPathKey(current)!==diskPathKey(real))throw Error("file_changed");
     return use(fd,stat);
   } finally {fs.closeSync(fd);}
@@ -117,7 +120,7 @@ export function listFiles(root:string,{subdir,max_depth=3,limit=100,filter}:List
       const candidate=path.join(start,part);
       if(!fs.lstatSync(candidate).isDirectory())throw Error("invalid_path");
       start=checked(root,candidate);
-      permittedListPath(path.relative(root,start));
+      permittedListPath(relativeToRoot(root,start));
     }
     prefix=parts(subdir).join("/")+"/";
   }
@@ -140,7 +143,7 @@ export function listFiles(root:string,{subdir,max_depth=3,limit=100,filter}:List
           stat=fs.lstatSync(candidate);
           if(!stat.isDirectory() && (!stat.isFile() || stat.nlink>1))continue;
           real=checked(root,candidate);
-          permittedListPath(path.relative(root,real));
+          permittedListPath(relativeToRoot(root,real));
           if(diskPathKey(candidate)!==diskPathKey(real))continue;
         }catch{continue;}
         if(!query || name.toLowerCase().includes(query)){
@@ -177,7 +180,7 @@ export function resolveLocalImages(root:string,files:readonly string[]){
         : ext===".gif" ? ["GIF87a","GIF89a"].includes(ascii(0,6))
         : ext===".webp" && ascii(0,4)==="RIFF" && ascii(8,12)==="WEBP";
       if(!valid)throw Error("invalid_image");
-      return {absolutePath,relativePath:diskPathKey(path.relative(root,absolutePath)).split(path.sep).join("/"),
+      return {absolutePath,relativePath:diskPathKey(relativeToRoot(root,absolutePath)).split(path.sep).join("/"),
         size:stat.size,mtimeMs:stat.mtimeMs};
     });
   });
