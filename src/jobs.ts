@@ -168,14 +168,17 @@ export class Jobs {
     };
     const recordModel=(model:string)=>{this.db.prepare("UPDATE job_metadata SET model_used=? WHERE id=?").run(model,id);};
     let turnId:string|undefined,latestNote:string|undefined;
+    let autoReviewStatus:"denied"|"timedOut"|undefined;
     const completed=new Set<string>();
     const activity:NonNullable<Review["activity"]>=(phase,value,progress)=>{
-      if(value && value!==turnId){completed.clear();latestNote=undefined;}
+      if(value && value!==turnId){completed.clear();latestNote=undefined;autoReviewStatus=undefined;}
       turnId=value??turnId;
       if(progress?.completedItemId)completed.add(progress.completedItemId);
       if(progress?.note)latestNote=progress.note;
+      if(progress?.autoReviewStatus)autoReviewStatus=progress.autoReviewStatus;
       this.db.prepare("UPDATE jobs SET result=? WHERE id=? AND status='running'").run(JSON.stringify({
-        phase,turn_id:turnId,last_activity_at:Date.now(),steps_completed:completed.size,latest_note:latestNote
+        phase,turn_id:turnId,last_activity_at:Date.now(),steps_completed:completed.size,latest_note:latestNote,
+        auto_review_status:autoReviewStatus
       }),id);
     };
     let status="failed",out:Record<string,unknown>={};
@@ -224,6 +227,7 @@ export class Jobs {
       out={turn_id:turnId,error_code:code,error:status==="interrupted"?partial:stop?"请检查账号或额度，再按需重启并续接原线程。":reason,action_required:stop?"STOP_AND_ASK_USER":undefined,resume_command:stop&&thread&&!input.ephemeral?"codex_restart_server":undefined};
     }
     if(forkWarning)out.warning=forkWarning;
+    if(autoReviewStatus)out.auto_review_status=autoReviewStatus;
     this.db.prepare("UPDATE jobs SET status=?,thread=?,ended=?,result=? WHERE id=?").run(status,thread??null,Date.now(),JSON.stringify(out),id);
   }
   private saveQueuePhase(id:string,delivery:Delivery,phase:string,turnId?:string){

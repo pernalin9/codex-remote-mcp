@@ -108,7 +108,28 @@ function fakeAppServer() {
           status("item/completed",agent("final text","final","final_answer"));
           report({method:"turn/completed",params:{threadId,turn:{id:turnId,status:"completed"}}});
         };
-        if(req.params.input[0].text.startsWith("hold progress")){
+        const prompt=req.params.input[0].text;
+        const guardian=/^guardian (denied|timedOut)\b/.exec(prompt)?.[1];
+        if(guardian){
+          const approval=(event,state,turn=turnId,thread=threadId)=>report({
+            method:"item/autoApprovalReview/"+event,
+            params:{threadId:thread,turnId:turn,review:{status:state,rationale:"private reviewer rationale"}}
+          });
+          approval("started","inProgress");
+          const timer=setInterval(()=>{
+            if(!fs.existsSync(path.join(home,"decision-"+guardian)))return;
+            clearInterval(timer);
+            approval("completed",guardian);
+            const foreign=guardian==="denied"?"timedOut":"denied";
+            approval("completed",foreign,"wrong-turn");
+            approval("completed",foreign,turnId,"wrong-thread");
+            const finishTimer=setInterval(()=>{
+              if(fs.existsSync(path.join(home,"finish-"+guardian))){clearInterval(finishTimer);finish();}
+            },15);
+            finishTimer.unref();
+          },15);
+          timer.unref();
+        }else if(prompt.startsWith("hold progress")){
           const timer=setInterval(()=>{
             if(fs.existsSync(path.join(home,"finish"))){clearInterval(timer);finish();}
           },15);
@@ -306,24 +327,70 @@ test("images resolve in the resumed root, participate in both dedupe checks, and
   assert.equal(jobs.list(10,undefined,"alias").length,3);
 });
 
-test("execute uses automatic approval review and read-only review disables escalation on new and resumed threads",async t=>{
+test("MCP applies approval policies by grant and preserves sandbox modes for new and resumed threads",async t=>{
   const f=runtimeFixture(t);
   const {createReviewer}=await f.module("app-server-client");
   const {resetCodexServers}=await f.module("stdio");
   f.cleanups.push(resetCodexServers);
   const run=createReviewer(process.execPath);
+  const owner=await mcpFixture(f,run);
+  const legacy=await mcpFixture(f,run,undefined,undefined,false);
   const expected=[];
   for(const resume of [false,true]){
-    for(const mode of ["execute","review"]){
-      await run({mode,repo:"Target",prompt:"test approvals",ephemeral:true,thread_id:resume?threadId:undefined});
-      const policy=mode==="execute"?"on-request":"never";
-      const reviewer=mode==="execute"?"auto_review":undefined;
-      expected.push([resume?"thread/resume":"thread/start",policy,reviewer],["turn/start",policy,reviewer]);
+    for(const [rpc,mode] of [[owner,"execute"],[owner,"review"],[legacy,"review"]]){
+      const ephemeral=mode==="review" && !resume;
+      const response=await rpc("tools/call",{name:"codex_"+mode,arguments:{
+        repo:"Target",prompt:"test approvals",thread_id:resume?threadId:undefined,
+        ...(ephemeral?{ephemeral:true}:{}),wait_seconds:5
+      }});
+      const result=JSON.parse(response.result.content[0].text);
+      assert.equal(result.status,"completed",JSON.stringify(result));
+      assert.equal(result.thread_id,ephemeral?null:threadId);
+      const policy=rpc===owner?"on-request":"never";
+      const reviewer=rpc===owner?"auto_review":undefined;
+      const write=mode==="execute";
+      expected.push(
+        [resume?"thread/resume":"thread/start",policy,reviewer,write?"workspace-write":"read-only",resume?undefined:ephemeral],
+        ["turn/start",policy,reviewer,write?"workspaceWrite":"readOnly",undefined]
+      );
     }
   }
   const requests=fs.readFileSync(f.log,"utf8").trim().split("\n").map(line=>JSON.parse(line));
   assert.deepEqual(requests.filter(r=>["thread/start","thread/resume","turn/start"].includes(r.method))
-    .map(r=>[r.method,r.params.approvalPolicy,r.params.approvalsReviewer]),expected);
+    .map(r=>[r.method,r.params.approvalPolicy,r.params.approvalsReviewer,r.params.sandbox??r.params.sandboxPolicy.type,r.params.ephemeral]),expected);
+});
+
+test("Guardian progress and adverse decisions are visible without exposing review payloads",async t=>{
+  const f=runtimeFixture(t);
+  const [{createReviewer},{Jobs},{resetCodexServers}]=await Promise.all([
+    f.module("app-server-client"),f.module("jobs"),f.module("stdio")
+  ]);
+  const db=new DatabaseSync(":memory:");
+  const jobs=new Jobs(db,createReviewer(process.execPath));
+  f.cleanups.push(async()=>{await jobs.shutdown();await resetCodexServers();db.close();});
+  for(const status of ["denied","timedOut"]){
+    const {job_id}=await jobs.submit("review",{repo:"Target",prompt:"guardian "+status,autoReview:true,wait_seconds:0});
+    const pending=await eventually(async()=>{
+      const result=await jobs.get(job_id);
+      return result.phase==="auto_review_started" && result;
+    });
+    assert.equal(pending.auto_review_status,undefined);
+    assert.equal(pending.steps_completed,1);
+    fs.writeFileSync(path.join(f.home,"decision-"+status),"");
+    const decided=await eventually(async()=>{
+      const result=await jobs.get(job_id);
+      return result.phase==="auto_review_completed" && result;
+    });
+    assert.equal(decided.auto_review_status,status);
+    assert.ok(decided.last_activity_at>=pending.last_activity_at);
+    assert.equal(decided.steps_completed,1);
+    fs.writeFileSync(path.join(f.home,"finish-"+status),"");
+    const done=await jobs.get(job_id,5);
+    assert.equal(done.status,"completed");
+    assert.equal(done.final_response,"final text");
+    assert.equal(done.auto_review_status,status);
+    assert.doesNotMatch(JSON.stringify(done),/private reviewer rationale/);
+  }
 });
 
 test("full access follows the actual exposed thread root and workspace writes use private TEMP",async t=>{
@@ -493,14 +560,14 @@ test("outline passes the app-server cursor and full history preserves the offset
   assert.equal(pages[2],"A".repeat(8000)+"\n\n");
 });
 
-async function mcpFixture(f,review,start=async()=>({}),ops){
+async function mcpFixture(f,review,start=async()=>({}),ops,full=true){
   const {createApp}=await f.module("mcp");
-  const db=new DatabaseSync(path.join(f.home,"api.sqlite"));
+  const db=new DatabaseSync(path.join(f.home,full?"api.sqlite":"api-legacy.sqlite"));
   const base="https://fixture.example", access=randomUUID(), grantId=randomUUID();
   const app=createApp(db,base,review,start,async()=>({}),{},ops);
   db.prepare("INSERT INTO grants VALUES(?,?,?,?)")
     .run(grantId,"client",null,Math.floor(Date.now()/1000)+60);
-  db.prepare("INSERT INTO m1_grants VALUES(?)").run(grantId);
+  if(full)db.prepare("INSERT INTO m1_grants VALUES(?)").run(grantId);
   db.prepare("INSERT INTO access VALUES(?,?,?,?)").run(
     createHash("sha256").update(access).digest("base64url"),grantId,base+"/mcp/v1",Math.floor(Date.now()/1000)+60
   );

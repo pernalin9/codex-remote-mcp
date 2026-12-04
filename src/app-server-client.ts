@@ -13,7 +13,7 @@ import type { TurnCompletedNotification } from "./generated/app-server-schema/v2
 import type { ServerNotification } from "./generated/app-server-schema/ServerNotification";
 
 type ImageIdentity=Pick<ReturnType<typeof resolveLocalImages>[number],"relativePath"|"size"|"mtimeMs">;
-type Progress={completedItemId?:string;note?:string};
+type Progress={completedItemId?:string;note?:string;autoReviewStatus?:"denied"|"timedOut"};
 export interface Review {
   prompt:string;
   thread_id?:string;
@@ -28,6 +28,7 @@ export interface Review {
   local_images?:string[];
   network_access?:boolean;
   full_access?:boolean;
+  autoReview?:boolean;
   workspaceRoot?:string;
   imageIdentity?:ImageIdentity[];
   claim?:(cwd:string,thread?:string)=>void;
@@ -82,6 +83,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
   if (!Object.hasOwn(config,key)) throw new ReviewError("UNKNOWN_PROFILE");
   const model=input.model_override??config[key].model, effort=input.reasoning_effort??config[key].reasoningEffort;
   const write=input.mode==="execute";
+  const autoReview=write || input.autoReview===true;
   const full=write && input.full_access===true;
   const sandboxTmp=write && !full ? sandboxTempDirectory() : undefined;
   let actualModel=model;
@@ -116,12 +118,25 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
       } else if(msg.method==="turn/completed") {
         const event=msg.params;
         if(event.threadId===threadId && currentTurn===event.turn.id)done.resolve(event);
+      } else if(msg.method==="item/autoApprovalReview/started" || msg.method==="item/autoApprovalReview/completed") {
+        const event=msg.params;
+        if(event.threadId!==threadId || event.turnId!==currentTurn)return;
+        if(msg.method==="item/autoApprovalReview/started"){
+          input.activity?.("auto_review_started",currentTurn);
+        } else {
+          const status=event.review.status;
+          input.activity?.("auto_review_completed",currentTurn,
+            status==="denied" || status==="timedOut" ? {autoReviewStatus:status} : undefined);
+        }
       }
     }
     rpc.onNotice(raw=>{
       const msg=raw as ServerNotification;
-      if(msg.method!=="item/started" && msg.method!=="item/completed" && msg.method!=="model/rerouted" && msg.method!=="turn/completed")return;
+      if(msg.method!=="item/started" && msg.method!=="item/completed" && msg.method!=="model/rerouted" && msg.method!=="turn/completed" &&
+        msg.method!=="item/autoApprovalReview/started" && msg.method!=="item/autoApprovalReview/completed")return;
       if(msg.params.threadId!==threadId)return;
+      if(autoReview && msg.method==="item/autoApprovalReview/completed" && msg.params.review.status==="approved" &&
+        (earlyNotices || msg.params.turnId===currentTurn))input.sideEffect?.();
       if(earlyNotices){
         if(write && msg.method==="item/started" && ["commandExecution","fileChange","mcpToolCall"].includes(msg.params.item.type))input.sideEffect?.();
         earlyNotices.push(msg);
@@ -129,7 +144,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
       else if(currentTurn)handle(msg);
     });
     try {
-      const approvals = write
+      const approvals = autoReview
         ? {approvalPolicy:"on-request", approvalsReviewer:"auto_review"} as const
         : {approvalPolicy:"never"} as const;
       if (input.thread_id) {
