@@ -17,6 +17,7 @@ export function redactLogPath(p: string): string {
   return p
     .replace(/^\/v\/[^/]+/, "/v/:id")
     .replace(/^\/f\/[^/]+\/[^/]+/, "/f/:id/:idx")
+    .replace(/^\/z\/[^/]+/, "/z/:id")
     .replace(/^\/u\/[^/]+/, "/u/:token");
 }
 

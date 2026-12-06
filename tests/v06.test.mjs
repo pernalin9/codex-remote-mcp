@@ -86,6 +86,7 @@ test("redactLogPath strips view IDs, file indices, and upload tokens", async () 
   const { redactLogPath } = await import("../dist/mcp.js");
   assert.equal(redactLogPath("/v/AbCdEf123456"), "/v/:id");
   assert.equal(redactLogPath("/f/AbCdEf123456/0"), "/f/:id/:idx");
+  assert.equal(redactLogPath("/z/AbCdEf123456"), "/z/:id");
   assert.equal(redactLogPath("/u/secret_token_xyz"), "/u/:token");
   assert.equal(redactLogPath("/mcp/v1"), "/mcp/v1");
 });
@@ -179,6 +180,16 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
 
   const dl = await fetch(origin + "/f/" + view.view_id + "/0?download=1");
   assert.ok(dl.headers.get("content-disposition").startsWith("attachment;"));
+
+  // Batch ZIP download (/z/:id) returns valid STORE ZIP containing both files
+  const zipRes = await fetch(origin + "/z/" + view.view_id);
+  assert.equal(zipRes.status, 200);
+  assert.equal(zipRes.headers.get("content-type"), "application/zip");
+  const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+  assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+  assert.ok(zipBuf.includes(Buffer.from("chart.png")));
+  assert.ok(zipBuf.includes(Buffer.from("notes.txt")));
+  assert.ok(zipBuf.includes(Buffer.from("hello world 0123456789")));
 
   // PDF.js static asset check
   const pdfJs = await fetch(origin + "/assets/pdfjs/build/pdf.min.mjs");

@@ -12,7 +12,71 @@ const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const VIEW_ID_LEN = 12;
 const VIEW_ID_RE = /^[0-9A-Za-z]{12}$/;
 const MAX_STREAM_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_ZIP_BYTES = 500 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Fd(fd: number, size: number): number {
+  const buf = Buffer.allocUnsafe(Math.min(65536, Math.max(1, size)));
+  let crc = 0xffffffff;
+  let pos = 0;
+  while (pos < size) {
+    const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+    if (!n) break;
+    for (let i = 0; i < n; i++) crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+    pos += n;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function zipLocalHeader(nameBuf: Buffer, crc: number, size: number): Buffer {
+  const h = Buffer.alloc(30 + nameBuf.length);
+  h.writeUInt32LE(0x04034b50, 0);
+  h.writeUInt16LE(20, 4);      // version needed
+  h.writeUInt16LE(0x0800, 6);  // UTF-8 filename
+  h.writeUInt16LE(0, 8);       // STORE
+  h.writeUInt32LE(crc, 14);
+  h.writeUInt32LE(size, 18);
+  h.writeUInt32LE(size, 22);
+  h.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(h, 30);
+  return h;
+}
+
+function zipCentralHeader(nameBuf: Buffer, crc: number, size: number, offset: number): Buffer {
+  const h = Buffer.alloc(46 + nameBuf.length);
+  h.writeUInt32LE(0x02014b50, 0);
+  h.writeUInt16LE(20, 4);      // version made by
+  h.writeUInt16LE(20, 6);      // version needed
+  h.writeUInt16LE(0x0800, 8);  // UTF-8 filename
+  h.writeUInt16LE(0, 10);      // STORE
+  h.writeUInt32LE(crc, 16);
+  h.writeUInt32LE(size, 20);
+  h.writeUInt32LE(size, 24);
+  h.writeUInt16LE(nameBuf.length, 28);
+  h.writeUInt32LE(offset, 42);
+  nameBuf.copy(h, 46);
+  return h;
+}
+
+function zipEocd(count: number, cdSize: number, cdOffset: number): Buffer {
+  const e = Buffer.alloc(22);
+  e.writeUInt32LE(0x06054b50, 0);
+  e.writeUInt16LE(count, 8);
+  e.writeUInt16LE(count, 10);
+  e.writeUInt32LE(cdSize, 12);
+  e.writeUInt32LE(cdOffset, 16);
+  return e;
+}
 const UPLOAD_TTL_SEC = 900;
 const BLOCKED_UPLOAD_EXTS = new Set(
   ".exe .dll .so .dylib .msi .bat .cmd .com .scr .pif .vbs .vbe .js .cjs .mjs .ts .ps1 .psm1 .sh .bash .zsh .reg .lnk .hta .jar .py .rb .php".split(" ")
@@ -94,7 +158,7 @@ function buildCanvasHtml(viewUrl: string, title?: string): string {
   const safeUrl = escapeHtml(viewUrl);
   return (
     `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeTitle}</title>\n` +
-    `<style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;overflow:hidden;background:#14161a}</style></head>\n` +
+    `<style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;overflow:hidden;background:#f6f7f9}</style></head>\n` +
     `<body><iframe src="${safeUrl}" allow="fullscreen; clipboard-write" allowfullscreen></iframe></body></html>`
   );
 }
@@ -218,29 +282,25 @@ function writeSingleMultipartStream(req: Request, boundary: string, destPath: st
   });
 }
 
-function renderViewerHtml(data: unknown, title: string): string {
-  return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+function renderViewerHtml(data: unknown, title: string, cssVer: string, jsVer: string): string {
+  return `<!doctype html><html lang="zh" data-theme="light"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)}</title>
-<link rel="stylesheet" href="/assets/viewer.css">
+<link rel="stylesheet" href="/assets/viewer.css?v=${cssVer}">
 </head><body>
-<div class="app">
-  <header class="topbar">
-    <div class="title-wrap">
-      <span class="title" id="view-title"></span>
-      <span class="badge" id="view-counter" hidden></span>
-    </div>
-    <nav class="tabs" id="view-tabs" aria-label="文件列表"></nav>
-    <div class="controls" id="view-controls"></div>
+<div class="studio" id="studio-root">
+  <header class="toolbar" id="studio-toolbar">
+    <div class="toolbar-left" id="toolbar-left"></div>
+    <div class="toolbar-center" id="toolbar-center"></div>
+    <div class="toolbar-right" id="toolbar-right"></div>
   </header>
-  <main class="stage" id="view-stage"></main>
-  <footer class="caption-bar" id="caption-bar" hidden>
-    <span id="caption-text"></span>
-    <span class="caption-meta" id="caption-meta"></span>
-  </footer>
+  <div class="workspace" id="studio-workspace">
+    <aside class="rail" id="thumb-rail" hidden aria-label="文件缩略导航"></aside>
+    <main class="stage" id="view-stage"></main>
+  </div>
 </div>
 <script type="application/json" id="view-data">${safeJsonScript(data)}</script>
-<script type="module" src="/assets/viewer.js"></script>
+<script type="module" src="/assets/viewer.js?v=${jsVer}"></script>
 </body></html>`;
 }
 
@@ -251,12 +311,16 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
   ].join(";"));
 
   const assetsDir = fileURLToPath(new URL("../assets/", import.meta.url));
+  const assetVersion = (name: string) => {
+    try { return createHash("sha256").update(fs.readFileSync(path.join(assetsDir, name))).digest("hex").slice(0, 8); }
+    catch { return "0"; }
+  };
   app.get("/assets/viewer.css", (_req, res) => {
-    res.set("Cache-Control", "public, max-age=3600");
+    res.set("Cache-Control", "private, no-cache");
     res.type("css").sendFile("viewer.css", { root: assetsDir });
   });
   app.get("/assets/viewer.js", (_req, res) => {
-    res.set("Cache-Control", "public, max-age=3600");
+    res.set("Cache-Control", "private, no-cache");
     res.type("application/javascript").sendFile("viewer.js", { root: assetsDir });
   });
 
@@ -435,15 +499,108 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       return;
     }
     const stored = JSON.parse(row.items_json) as StoredItem[];
-    const items = stored.map((it, idx) => inspectItem(row.root, row.id, idx, it));
+    const items = stored.map((it, idx) => {
+      const info = inspectItem(row.root, row.id, idx, it);
+      return info.exists
+        ? { ...info, raw_url: `/f/${row.id}/${idx}`, download_url: `/f/${row.id}/${idx}?download=1` }
+        : info;
+    });
     const viewTitle = row.title ?? (stored[0] ? path.basename(stored[0].path) : "Codex 预览");
     res.set({
-      "Content-Security-Policy": "default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors *",
+      "Content-Security-Policy": "default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors *",
       "Referrer-Policy": "no-referrer",
       "X-Robots-Tag": "noindex, nofollow",
       "Cache-Control": "private, no-store"
     });
-    res.type("html").send(renderViewerHtml({ view_id: row.id, view_url: `${base}/v/${row.id}`, title: row.title, items }, viewTitle));
+    const existingCount = items.filter(it => it.exists).length;
+    res.type("html").send(renderViewerHtml(
+      { view_id: row.id, view_url: `${base}/v/${row.id}`, zip_url: existingCount >= 2 ? `/z/${row.id}` : null, title: row.title, items },
+      viewTitle,
+      assetVersion("viewer.css"),
+      assetVersion("viewer.js")
+    ));
+  });
+
+  app.get("/z/:id", async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? "");
+    const row = VIEW_ID_RE.test(id)
+      ? (db.prepare("SELECT * FROM media_views WHERE id=?").get(id) as ViewRow | undefined)
+      : undefined;
+    if (!row || !exposedDirectory(row.root) || isProjectlessDirectory(row.root)) {
+      if (!checkMissBudget(res)) return;
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const stored = JSON.parse(row.items_json) as StoredItem[];
+    const opened: { fd: number; size: number; crc: number; nameBuf: Buffer }[] = [];
+    const usedNames = new Set<string>();
+    let totalBytes = 0;
+    try {
+      for (let i = 0; i < stored.length; i++) {
+        try {
+          const file = openRegularFile(row.root, stored[i].path, MAX_ZIP_BYTES);
+          if (totalBytes + file.stat.size > MAX_ZIP_BYTES) {
+            fs.closeSync(file.fd);
+            throw Error("zip_too_large");
+          }
+          totalBytes += file.stat.size;
+          const baseName = path.basename(stored[i].path) || `file-${i + 1}`;
+          let entryName = baseName;
+          let suffix = 2;
+          while (usedNames.has(entryName.toLowerCase())) {
+            const ext = path.extname(baseName);
+            const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+            entryName = `${stem}-${suffix++}${ext}`;
+          }
+          usedNames.add(entryName.toLowerCase());
+          const crc = crc32Fd(file.fd, file.stat.size);
+          opened.push({ fd: file.fd, size: file.stat.size, crc, nameBuf: Buffer.from(entryName, "utf8") });
+        } catch (err) {
+          if (err instanceof Error && err.message === "zip_too_large") throw err;
+        }
+      }
+      if (!opened.length) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const zipBase = (row.title || row.id).replace(/[\\/:*?"<>|]/g, "_").slice(0, 80) || row.id;
+      res.set({
+        "Content-Type": "application/zip",
+        "Content-Disposition": contentDisposition("attachment", `${zipBase}.zip`),
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex, nofollow",
+        "Cache-Control": "private, no-store"
+      });
+      let offset = 0;
+      const centrals: Buffer[] = [];
+      const buf = Buffer.allocUnsafe(65536);
+      for (const entry of opened) {
+        const local = zipLocalHeader(entry.nameBuf, entry.crc, entry.size);
+        centrals.push(zipCentralHeader(entry.nameBuf, entry.crc, entry.size, offset));
+        res.write(local);
+        offset += local.length;
+        let pos = 0;
+        while (pos < entry.size) {
+          const n = fs.readSync(entry.fd, buf, 0, Math.min(buf.length, entry.size - pos), pos);
+          if (!n) break;
+          const ok = res.write(buf.subarray(0, n));
+          pos += n;
+          offset += n;
+          if (!ok) await new Promise<void>(resolve => res.once("drain", resolve));
+        }
+      }
+      const cdBuf = Buffer.concat(centrals);
+      res.write(cdBuf);
+      res.end(zipEocd(opened.length, cdBuf.length, offset));
+    } catch (err) {
+      const code = err instanceof Error && err.message === "zip_too_large" ? "file_too_large" : "zip_failed";
+      if (!res.headersSent) res.status(code === "file_too_large" ? 413 : 500).json({ error: code });
+      else res.destroy();
+    } finally {
+      for (const entry of opened) {
+        try { fs.closeSync(entry.fd); } catch { /* ignore */ }
+      }
+    }
   });
 
   app.get("/f/:id/:idx", (req: Request, res: Response) => {
