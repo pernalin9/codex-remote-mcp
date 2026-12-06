@@ -132,7 +132,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
   }));
   if(media){
     server.registerTool("repo_preview",{
-      description:"为仓库内 1–12 个多媒体或文档文件创建持久动态预览视图，返回短链 view_url、现成 canvas_html 与原始下载 raw_url。",
+      description:"为仓库内 1–12 个多媒体或文档文件创建持久动态预览视图。向用户展示时请打开 Canvas（画布），将返回的 canvas_html 作为单文件 HTML 可交互页面直接预览/实时渲染，并在正文附 view_url 链接（勿在正文中贴裸 HTML 代码块）。",
       inputSchema:{
         repo:repoName.optional().describe("项目全称或别名，省略时使用默认项目。"),
         title:z.string().trim().min(1).max(200).optional().describe("预览页顶部标题，省略时取首个文件名。"),
