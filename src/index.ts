@@ -1,3 +1,4 @@
+import { mkdirSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +9,29 @@ import { threadManagement } from "./thread-management.js";
 import { bridgePort, codexExecutable, dataDirectory, loadBridgeEnv, lockDataDirectory, publicOrigin } from "./runtime.js";
 import { publishInstance } from "./instance.js";
 import { bridgeRestartOperations, checkPreflight } from "./bridge-restart.js";
+
+const daemonLogDir = process.env.CODEX_BRIDGE_DAEMON_LOG_DIR;
+if (daemonLogDir) {
+  delete process.env.CODEX_BRIDGE_DAEMON_LOG_DIR;
+  mkdirSync(daemonLogDir, { mode: 0o700, recursive: true });
+  const outFd = openSync(path.join(daemonLogDir, "service.log"), "a", 0o600);
+  const errFd = openSync(path.join(daemonLogDir, "service-error.log"), "a", 0o600);
+  const redirect = (fd: number) => ((chunk: string | Uint8Array, encoding?: BufferEncoding | ((err?: Error | null) => void), cb?: (err?: Error | null) => void) => {
+    const callback = typeof encoding === "function" ? encoding : cb;
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8") : chunk;
+    try { writeSync(fd, buf); callback?.(null); return true; } catch (e) { callback?.(e as Error); return false; }
+  }) as typeof process.stdout.write;
+  process.stdout.write = redirect(outFd);
+  process.stderr.write = redirect(errFd);
+  process.on("uncaughtException", err => {
+    try { writeSync(errFd, (err?.stack ?? String(err)) + "\n"); } catch { /* ignore */ }
+    process.exit(1);
+  });
+  process.on("unhandledRejection", reason => {
+    try { writeSync(errFd, (reason instanceof Error ? reason.stack ?? reason.message : String(reason)) + "\n"); } catch { /* ignore */ }
+    process.exit(1);
+  });
+}
 
 const preflight=process.argv[2]==="--preflight";
 if(preflight && (process.env.PORT!=="0" || !process.env.CODEX_BRIDGE_DATA_DIR ||

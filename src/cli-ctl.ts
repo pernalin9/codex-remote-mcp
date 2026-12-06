@@ -18,6 +18,41 @@ async function waitFor<T>(ms:number,check:()=>Promise<T|undefined>|T|undefined) 
   }while(Date.now()<deadline);
 }
 
+function spawnWindowsBreakaway(entry: string, data: string): Promise<number | undefined> {
+  const childEnv: Record<string, string | undefined> = { ...bridgeChildEnv(), CODEX_BRIDGE_DAEMON_LOG_DIR: data };
+  const envList = Object.entries(childEnv)
+    .filter(([k, v]) => k && !k.startsWith("=") && !k.includes("=") && typeof v === "string" && !k.includes("\0") && !v.includes("\0"))
+    .map(([k, v]) => `${k}=${v}`);
+  const payload = JSON.stringify({
+    cmd: `"${process.execPath}" "${entry}"`,
+    cwd: projectRoot,
+    env: envList
+  });
+  const psScript =
+    "$ErrorActionPreference = 'Stop'; " +
+    "$ms = [IO.MemoryStream]::new(); [Console]::OpenStandardInput().CopyTo($ms); " +
+    "$cfg = [Text.Encoding]::UTF8.GetString($ms.ToArray()) | ConvertFrom-Json; " +
+    "$startup = New-CimInstance -ClientOnly -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = [string[]]$cfg.env }; " +
+    "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cfg.cmd; CurrentDirectory = $cfg.cwd; ProcessStartupInformation = $startup }; " +
+    "if ($res.ReturnValue -ne 0 -or -not $res.ProcessId) { throw ('WMI Create failed: ' + $res.ReturnValue) }; " +
+    "[Console]::Out.Write($res.ProcessId)";
+  return new Promise(resolve => {
+    const ps = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+      cwd: projectRoot, windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: 8000
+    });
+    let out = "";
+    ps.stdout.setEncoding("utf8");
+    ps.stdout.on("data", chunk => { out += chunk; });
+    ps.once("error", () => resolve(undefined));
+    ps.once("close", code => {
+      const pid = code === 0 ? Number(out.trim()) : NaN;
+      resolve(Number.isSafeInteger(pid) && pid > 0 ? pid : undefined);
+    });
+    ps.stdin.on("error", () => {});
+    ps.stdin.end(Buffer.from(payload, "utf8"));
+  });
+}
+
 async function start(data:string,port:number) {
   const entry=path.join(projectRoot,"dist","index.js");
   if(!existsSync(entry))throw new Error("Build the bridge first with npm run build.");
@@ -28,22 +63,30 @@ async function start(data:string,port:number) {
 
   mkdirSync(data,{mode:0o700,recursive:true});
   const logs=logNames.map(name=>path.join(data,name));
-  const descriptors:number[]=[];
-  let child;
-  try{
-    for(const file of logs)descriptors.push(openSync(file,"a",0o600));
-    child=spawn(process.execPath,[entry],{
-      cwd:projectRoot,env:bridgeChildEnv(),detached:true,windowsHide:true,stdio:["ignore",descriptors[0],descriptors[1]]
-    });
-  }finally{for(const fd of descriptors)closeSync(fd);}
+  let spawnedPid: number | undefined;
   let failed=false;
-  child.once("error",()=>{failed=true;});
-  child.once("exit",()=>{failed=true;});
-  child.unref();
+  if(process.platform==="win32"){
+    spawnedPid=await spawnWindowsBreakaway(entry,data);
+  }
+  if(!spawnedPid){
+    const descriptors:number[]=[];
+    let child;
+    try{
+      for(const file of logs)descriptors.push(openSync(file,"a",0o600));
+      child=spawn(process.execPath,[entry],{
+        cwd:projectRoot,env:bridgeChildEnv(),detached:true,windowsHide:true,stdio:["ignore",descriptors[0],descriptors[1]]
+      });
+    }finally{for(const fd of descriptors)closeSync(fd);}
+    child.once("error",()=>{failed=true;});
+    child.once("exit",()=>{failed=true;});
+    child.unref();
+    spawnedPid=child.pid;
+  }
   const ready=await waitFor(12000,async()=>{
-    if(failed)return false;
+    if(failed || !spawnedPid)return false;
+    try{process.kill(spawnedPid,0);}catch{return false;}
     const active=await verifiedInstance(data);
-    if(active?.entry.pid===child.pid && active?.state==="ready" && await bridgeHealth(active.entry.port)==="bridge")return active.entry;
+    if(active?.entry.pid===spawnedPid && active?.state==="ready" && await bridgeHealth(active.entry.port)==="bridge")return active.entry;
   });
   if(!ready)throw new Error("The bridge did not become ready. Inspect "+logs[1]);
   console.log("Bridge running (PID "+ready.pid+") at 127.0.0.1:"+ready.port);
