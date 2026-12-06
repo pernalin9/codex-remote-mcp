@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import * as fs from "node:fs";
+import { request as httpRequest } from "node:http";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { configuredBridge } from "./config-fixture.mjs";
+
+const issuer = "https://codex-v06.example";
+
+async function startServer(app, t) {
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return "http://127.0.0.1:" + server.address().port;
+}
+
+async function postJson(url, body, headers = {}) {
+  return fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+}
+
+async function oauthToken(origin, issueCode, redirectUri = "http://127.0.0.1:43210/callback", full = true) {
+  const reg = await postJson(origin + "/oauth/register", { redirect_uris: [redirectUri], token_endpoint_auth_method: "none" });
+  assert.equal(reg.status, 201);
+  const c = await reg.json();
+  const challenge = randomBytes(32).toString("base64url");
+  const params = new URLSearchParams({
+    client_id: c.client_id, redirect_uri: redirectUri, response_type: "code",
+    resource: issuer + "/mcp/v1", code_challenge_method: "S256",
+    code_challenge: createHash("sha256").update(challenge).digest("base64url")
+  });
+  const page = await fetch(origin + "/oauth/authorize?" + params);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  const nonce = /name="nonce" value="([^"]+)"/.exec(html)[1];
+  const request_id = /name="request_id" value="([^"]+)"/.exec(html)[1];
+  const cookie = page.headers.get("set-cookie").split(";")[0];
+  const approval_code = issueCode(request_id);
+  const approved = await postJson(origin + "/oauth/authorize", { nonce, request_id, approval_code }, { cookie });
+  assert.equal(approved.status, 200);
+  const redir = /<a href="([^"]+)"/.exec(await approved.text())[1].replaceAll("&amp;", "&");
+  const code = new URL(redir).searchParams.get("code");
+  const tok = await postJson(origin + "/oauth/token", {
+    grant_type: "authorization_code", client_id: c.client_id, code, code_verifier: challenge,
+    redirect_uri: redirectUri, resource: issuer + "/mcp/v1"
+  });
+  assert.equal(tok.status, 200);
+  const data = await tok.json();
+  return data.access_token;
+}
+
+async function rpcCall(origin, token, method, params) {
+  const res = await postJson(origin + "/mcp/v1", { jsonrpc: "2.0", id: 1, method, params }, {
+    accept: "application/json, text/event-stream",
+    authorization: "Bearer " + token,
+    "mcp-protocol-version": "2025-11-25"
+  });
+  assert.equal(res.status, 200);
+  const payload = await res.json();
+  assert.equal(payload.error, undefined);
+  return payload.result;
+}
+
+test("mode-sliced workflow rules preserve unmarked text and slice chat/task/local cleanly", async () => {
+  const { sliceByMode, readWorkflowRules } = await import("../dist/config.js");
+  assert.equal(sliceByMode("plain\r\ntext", "local"), "plain\r\ntext");
+  const sample = "CORE\n<!-- @mode: chat -->\nCHAT_ONLY\n<!-- @mode: end -->\n<!-- @mode: task,local -->\nTASK_LOCAL\n<!-- @mode: end -->";
+  assert.ok(sliceByMode(sample, "chat").includes("CHAT_ONLY"));
+  assert.ok(!sliceByMode(sample, "chat").includes("TASK_LOCAL"));
+  assert.ok(sliceByMode(sample, "task").includes("TASK_LOCAL"));
+  assert.ok(!sliceByMode(sample, "local").includes("CHAT_ONLY"));
+
+  for (const mode of ["chat", "task", "local"]) {
+    const { text } = readWorkflowRules(mode);
+    assert.ok(text.includes("[本回答已经与codex合作review]"), mode + " keeps review badge");
+    assert.ok([...text].length <= 10000);
+  }
+  assert.ok(readWorkflowRules("chat").text.includes("Chat 模式"));
+  assert.ok(readWorkflowRules("task").text.includes("Task 模式"));
+  assert.ok(readWorkflowRules("local").text.includes("Local Harness 模式"));
+});
+
+test("redactLogPath strips view IDs, file indices, and upload tokens", async () => {
+  const { redactLogPath } = await import("../dist/mcp.js");
+  assert.equal(redactLogPath("/v/AbCdEf123456"), "/v/:id");
+  assert.equal(redactLogPath("/f/AbCdEf123456/0"), "/f/:id/:idx");
+  assert.equal(redactLogPath("/u/secret_token_xyz"), "/u/:token");
+  assert.equal(redactLogPath("/mcp/v1"), "/mcp/v1");
+});
+
+test("OAuth accepts RFC 8252 loopback redirect URIs and rejects arbitrary origins", async t => {
+  const fixture = configuredBridge(t);
+  const [{ createApp }, { createStart, createGetProject }, { threadManagement }] = await Promise.all([
+    fixture("mcp"), fixture("start"), fixture("thread-management")
+  ]);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "ok", truncated: false }),
+    createStart(process.execPath), createGetProject(process.execPath), threadManagement(process.execPath));
+  const origin = await startServer(app, t);
+
+  assert.equal((await postJson(origin + "/oauth/register", { redirect_uris: ["https://evil.example/cb"] })).status, 400);
+  assert.equal((await postJson(origin + "/oauth/register", { redirect_uris: ["http://127.0.0.1:8080/a/../b"] })).status, 400);
+
+  const token = await oauthToken(origin, app.locals.issueApprovalCode, "http://127.0.0.1:43210/callback");
+  const start = await rpcCall(origin, token, "tools/call", { name: "codex_start", arguments: { repo: "pic", mode: "local" } });
+  assert.equal(start.structuredContent.mode, "local");
+
+  // Per-request cookie isolation & 5-minute approval code copy
+  const reg2 = await (await postJson(origin + "/oauth/register", { redirect_uris: ["http://localhost:8080/cb"], token_endpoint_auth_method: "none" })).json();
+  const q = new URLSearchParams({ client_id: reg2.client_id, redirect_uri: "http://localhost:8080/cb", response_type: "code", code_challenge_method: "S256", code_challenge: "a".repeat(43) });
+  const p1 = await fetch(origin + "/oauth/authorize?" + q);
+  const p2 = await fetch(origin + "/oauth/authorize?" + q);
+  const c1 = p1.headers.get("set-cookie").split("=")[0];
+  const c2 = p2.headers.get("set-cookie").split("=")[0];
+  assert.notEqual(c1, c2);
+  assert.ok((await p1.text()).includes("授权码最长有效 5 分钟"));
+});
+
+test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradation, and upload loop", async t => {
+  const fixture = configuredBridge(t);
+  const [{ createApp }, { createStart, createGetProject }, { threadManagement }, { resolveProjectPath }] = await Promise.all([
+    fixture("mcp"), fixture("start"), fixture("thread-management"), fixture("projects")
+  ]);
+  const root = await resolveProjectPath("pic");
+  const imgBytes = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("0123456789abcdef")]);
+  fs.writeFileSync(path.join(root, "chart.png"), imgBytes);
+  fs.writeFileSync(path.join(root, "notes.txt"), "hello world 0123456789");
+  fs.writeFileSync(path.join(root, ".env"), "SECRET=1");
+
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "done\n[[PREVIEW_FILE: chart.png | 自动挂载图注]]", truncated: false }),
+    createStart(process.execPath), createGetProject(process.execPath), threadManagement(process.execPath));
+  const origin = await startServer(app, t);
+  const token = await oauthToken(origin, app.locals.issueApprovalCode);
+
+  // Sensitive file rejected
+  const blocked = await rpcCall(origin, token, "tools/call", { name: "repo_preview", arguments: { repo: "pic", items: [{ path: ".env" }] } });
+  assert.equal(blocked.isError, true);
+
+  // Create persistent 2-item preview
+  const created = await rpcCall(origin, token, "tools/call", {
+    name: "repo_preview",
+    arguments: { repo: "pic", title: "测试视图", items: [{ path: "chart.png", caption: "图1说明" }, { path: "notes.txt", caption: "文本说明" }] }
+  });
+  const view = JSON.parse(created.content[0].text);
+  assert.match(view.view_id, /^[0-9A-Za-z]{12}$/);
+  assert.ok(view.canvas_html.includes(view.view_url));
+  assert.equal(view.items.length, 2);
+
+  // Fetch /v/:id HTML & security headers
+  const pageRes = await fetch(origin + "/v/" + view.view_id);
+  assert.equal(pageRes.status, 200);
+  assert.equal(pageRes.headers.get("referrer-policy"), "no-referrer");
+  assert.ok(pageRes.headers.get("content-security-policy").includes("frame-ancestors *"));
+  const pageHtml = await pageRes.text();
+  assert.ok(pageHtml.includes("图1说明"));
+
+  // Fetch /f/:id/:idx full, HEAD, ETag 304, Range 206, 416, download=1
+  const fullRes = await fetch(origin + "/f/" + view.view_id + "/1");
+  assert.equal(fullRes.status, 200);
+  assert.equal(await fullRes.text(), "hello world 0123456789");
+  assert.ok(fullRes.headers.get("content-security-policy").includes("sandbox"));
+  const etag = fullRes.headers.get("etag");
+  assert.equal((await fetch(origin + "/f/" + view.view_id + "/1", { method: "HEAD" })).status, 200);
+  assert.equal((await fetch(origin + "/f/" + view.view_id + "/1", { headers: { "if-none-match": etag } })).status, 304);
+
+  const r1 = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { range: "bytes=0-4" } });
+  assert.equal(r1.status, 206);
+  assert.equal(await r1.text(), "hello");
+  const r2 = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { range: "bytes=-5" } });
+  assert.equal(r2.status, 206);
+  assert.equal(await r2.text(), "56789");
+  const rBad = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { range: "bytes=999-1000" } });
+  assert.equal(rBad.status, 416);
+
+  const dl = await fetch(origin + "/f/" + view.view_id + "/0?download=1");
+  assert.ok(dl.headers.get("content-disposition").startsWith("attachment;"));
+
+  // PDF.js static asset check
+  const pdfJs = await fetch(origin + "/assets/pdfjs/build/pdf.min.mjs");
+  assert.equal(pdfJs.status, 200);
+
+  // Delete one file on disk -> /v/:id still 200 with exists:false & preserved caption, /f returns 404
+  fs.unlinkSync(path.join(root, "notes.txt"));
+  const degraded = await (await fetch(origin + "/v/" + view.view_id)).text();
+  const dataJson = JSON.parse(/<script type="application\/json" id="view-data">([^<]+)<\/script>/.exec(degraded)[1]);
+  assert.equal(dataJson.items[0].exists, true);
+  assert.equal(dataJson.items[1].exists, false);
+  assert.equal(dataJson.items[1].caption, "文本说明");
+  assert.equal((await fetch(origin + "/f/" + view.view_id + "/1")).status, 404);
+
+  // [[PREVIEW_FILE]] auto-attached in codex_review result
+  const rev = await rpcCall(origin, token, "tools/call", { name: "codex_review", arguments: { repo: "pic", prompt: "go" } });
+  const revOut = JSON.parse(rev.content[0].text);
+  assert.ok(revOut.shared_preview?.view_id);
+  assert.equal(revOut.shared_preview.items[0].caption, "自动挂载图注");
+
+  // Upload: default inbox PUT + one-time consumption + explicit overwrite=false + executable blocked + multipart POST
+  const blockedExt = await rpcCall(origin, token, "tools/call", { name: "repo_upload_url", arguments: { repo: "pic", filename: "bad.ps1" } });
+  assert.equal(blockedExt.isError, true);
+
+  const up1 = JSON.parse((await rpcCall(origin, token, "tools/call", { name: "repo_upload_url", arguments: { repo: "pic", filename: "report.pdf", max_bytes: 32 } })).content[0].text);
+  const upPath = new URL(up1.upload_url).pathname;
+  const putRes = await fetch(origin + upPath, { method: "PUT", body: Buffer.from("%PDF-1.7-ok") });
+  assert.equal(putRes.status, 200);
+  const putData = await putRes.json();
+  assert.equal(putData.saved_path, ".ai-handoff/uploads/report.pdf");
+  assert.equal(fs.readFileSync(path.join(root, ".ai-handoff", "uploads", "report.pdf"), "utf8"), "%PDF-1.7-ok");
+  // One-time ticket consumed
+  assert.equal((await fetch(origin + upPath, { method: "PUT", body: "again" })).status, 404);
+
+  // Explicit path defaults to overwrite=false
+  const conflict = await rpcCall(origin, token, "tools/call", { name: "repo_upload_url", arguments: { repo: "pic", target_path: "chart.png" } });
+  assert.equal(conflict.isError, true);
+
+  // Multipart POST fallback
+  const up2 = JSON.parse((await rpcCall(origin, token, "tools/call", { name: "repo_upload_url", arguments: { repo: "pic", target_path: "out/data.csv" } })).content[0].text);
+  const boundary = "----TestBoundary123";
+  const mpBody = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.csv"\r\nContent-Type: text/csv\r\n\r\na,b\n1,2\r\n--${boundary}--\r\n`;
+  const mpRes = await fetch(origin + new URL(up2.upload_url).pathname, {
+    method: "POST",
+    headers: { "content-type": "multipart/form-data; boundary=" + boundary },
+    body: mpBody
+  });
+  assert.equal(mpRes.status, 200);
+  assert.equal(fs.readFileSync(path.join(root, "out", "data.csv"), "utf8"), "a,b\n1,2");
+
+  // clearMediaViews invalidates view
+  assert.ok(app.locals.clearMediaViews() >= 2);
+  assert.equal((await fetch(origin + "/v/" + view.view_id)).status, 404);
+});
+
+test("private pipe /mcp/local exposes trimmed 10-tool local set and is unreachable on TCP HTTP", async t => {
+  const fixture = configuredBridge(t);
+  const [{ createApp }, { createStart, createGetProject }, { threadManagement }, { publishInstance, readInstance, controlAddress }] = await Promise.all([
+    fixture("mcp"), fixture("start"), fixture("thread-management"), fixture("instance")
+  ]);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "ok", truncated: false }),
+    createStart(process.execPath), createGetProject(process.execPath), threadManagement(process.execPath));
+  const origin = await startServer(app, t);
+
+  // Public TCP Express does NOT expose /mcp/local
+  assert.equal((await postJson(origin + "/mcp/local", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })).status, 404);
+
+  const dataDir = fs.mkdtempSync(path.join(path.dirname(new URL("./v06.test.mjs", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "pipe-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const unpublish = await publishInstance(dataDir, 19999, app.locals.issueApprovalCode, () => {}, {
+    clearViews: app.locals.clearMediaViews,
+    handleLocalMcp: app.locals.handleLocalMcp
+  });
+  t.after(unpublish);
+
+  const inst = readInstance(dataDir);
+  const pipeRpc = (body) => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      socketPath: controlAddress(dataDir, inst.token),
+      path: "/mcp/local",
+      method: "POST",
+      headers: {
+        authorization: inst.token,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-11-25"
+      }
+    }, res => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", c => { text += c; });
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(body));
+  });
+
+  const listed = await pipeRpc({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.equal(listed.status, 200);
+  const names = listed.body.result.tools.map(x => x.name).sort();
+  assert.equal(names.length, 10);
+  assert.ok(!names.some(n => n.startsWith("repo_")));
+
+  const started = await pipeRpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "codex_start", arguments: { repo: "pic" } } });
+  assert.equal(started.body.result.structuredContent.mode, "local");
+});

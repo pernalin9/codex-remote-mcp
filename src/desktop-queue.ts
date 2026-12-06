@@ -178,7 +178,7 @@ export function desktopQueue(exe:string){
         callbacks.record(delivery);
         try{
           await rpc.request("thread/queue/add",{threadId,clientUserMessageId:id,input:[
-            {type:"text",text:input.prompt+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.",text_elements:[]}
+            {type:"text",text:input.prompt+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.\nIf a generated or referenced media/document file should be previewed or downloaded by the user, optionally include [[PREVIEW_FILE: relative/path | optional caption]] on its own line.",text_elements:[]}
           ]});
           callbacks.phase("queued");
         }catch(e){

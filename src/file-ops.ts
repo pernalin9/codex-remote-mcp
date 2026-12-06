@@ -4,28 +4,52 @@ import {createHash,randomUUID} from "node:crypto";
 import {canonicalDiskPath,diskPathKey} from "./projects.js";
 const maxBytes=5*1024*1024;
 const binaryExtensions=new Set(".pdf .png .jpg .jpeg .webp .gif .ico .xlsx .xls .docx .pptx .zip .7z .tar .gz .exe .dll .so .dylib .wasm .sqlite .db .mp3 .mp4 .mov .ttf .woff .woff2".split(" "));
-function parts(s:string){
+export function parts(s:string){
   const list=s.split(/[\\/]/);
   if(list.some(p=>!p || p==="." || p===".." || /[:*?"<>|\x00-\x1f~]/.test(p) || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.|$)/i.test(p))) throw Error("invalid_path");
   return list;
 }
-function relativeToRoot(root:string,target:string) {
+export function relativeToRoot(root:string,target:string) {
   return path.relative(canonicalDiskPath(root),canonicalDiskPath(target));
 }
-function checked(root:string,target:string){
+export function checked(root:string,target:string){
   const real=fs.realpathSync.native(target);
   const rel=relativeToRoot(root,real);
   if(path.isAbsolute(rel)||rel===".."||rel.startsWith(".."+path.sep))throw Error("invalid_path");
   return real;
 }
-function permitted(rel:string){
+export function permitted(rel:string){
   if(parts(rel).some(p=>/^(\.git|\.env(?:\..*)?|id_rsa.*|.*\.(pem|key|pfx|p12)|.*password.*\.txt)$/i.test(p)) || /(?:^|[\\/])\.codex[\\/]auth\.json$/i.test(rel)) throw Error("blocked_sensitive_path");
 }
-function checkedFile(root:string,relative:string) {
+export function checkedFile(root:string,relative:string) {
   permitted(relative);
   const real=checked(root,path.join(root,...parts(relative)));
   permitted(relativeToRoot(root,real));
   return real;
+}
+
+export function openRegularFile(root:string,relative:string,limit:number):{fd:number;stat:fs.Stats;real:string} {
+  const real=checkedFile(root,relative);
+  const check=(stat:fs.Stats)=>{
+    if(!stat.isFile())throw Error("not_regular_file");
+    if(stat.nlink>1)throw Error("hardlink_not_allowed");
+    if(stat.size>limit)throw Error("file_too_large");
+  };
+  const before=fs.lstatSync(real);
+  check(before);
+  const fd=fs.openSync(real,fs.constants.O_RDONLY | (process.platform==="win32" ? 0 : fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK));
+  try {
+    const stat=fs.fstatSync(fd);
+    check(stat);
+    if(stat.dev!==before.dev || stat.ino!==before.ino)throw Error("file_changed");
+    const current=checked(root,real);
+    permitted(relativeToRoot(root,current));
+    if(diskPathKey(current)!==diskPathKey(real))throw Error("file_changed");
+    return {fd,stat,real};
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
 }
 
 function withRegularFile<T>(root:string,real:string,limit:number,use:(fd:number,stat:fs.Stats)=>T):T {

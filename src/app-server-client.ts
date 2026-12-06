@@ -213,7 +213,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
         sandboxPolicy:full ? {type:"dangerFullAccess"} : sandboxTmp
           ? {type:"workspaceWrite",writableRoots:[cwd,sandboxTmp],networkAccess,excludeTmpdirEnvVar:false,excludeSlashTmp:true}
           : {type:"readOnly",networkAccess},
-        input:[{type:"text",text:input.prompt+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.",text_elements:[]},
+        input:[{type:"text",text:input.prompt+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.\nIf a generated or referenced media/document file should be previewed or downloaded by the user, optionally include [[PREVIEW_FILE: relative/path | optional caption]] on its own line.",text_elements:[]},
           ...images.map(({absolutePath})=>({type:"localImage" as const,path:absolutePath}))]
       } satisfies TurnStartParams);
       currentTurn = start.turn.id;

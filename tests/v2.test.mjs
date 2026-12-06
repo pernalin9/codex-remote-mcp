@@ -604,7 +604,7 @@ test("MCP describes every parameter and caps submit and result waits independent
   const f=runtimeFixture(t);
   const rpc=await mcpFixture(f,async()=>({thread_id:threadId,final_response:"ok",truncated:false}));
   const {result:{tools}}=await rpc("tools/list",{});
-  assert.equal(tools.length,13);
+  assert.equal(tools.length,15);
   for(const {name,inputSchema} of tools){
     assert.equal(inputSchema.type,"object");
     assert.ok(Object.keys(inputSchema.properties).length);

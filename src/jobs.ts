@@ -25,7 +25,8 @@ export class Jobs {
   private restarting=false;
   private draining=false;
   private stopping=false;
-  constructor(private db:DatabaseSync,private run:Reviewer,private fork?:ThreadManagement["fork"]){
+  constructor(private db:DatabaseSync,private run:Reviewer,private fork?:ThreadManagement["fork"],
+    private preview?:(root:string,text:string,title?:string)=>unknown){
     db.function("project_root_key",{deterministic:true},root=>typeof root==="string" ? diskPathKey(root) : null);
     db.exec("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, thread TEXT, root TEXT, mode TEXT,status TEXT,started INTEGER,ended INTEGER,idem TEXT UNIQUE, fingerprint TEXT,signature TEXT,result TEXT NOT NULL)");
     db.exec("CREATE TABLE IF NOT EXISTS job_metadata(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,repo TEXT,profile TEXT,thread_action TEXT,model_used TEXT)");
@@ -57,7 +58,7 @@ export class Jobs {
       result.next_offset=end<full.length?end:null;
       if(result.truncated && !result.turn_id) result.legacy_truncated=true;
       result.truncated=Boolean(result.truncated || end<full.length);
-      if(offset) delete result.attached_files;
+      if(offset) { delete result.attached_files; delete result.shared_preview; }
     }
     return {phase:r.status==="running"?"starting":r.status,last_activity_at:r.ended??r.started,...metadata,job_id:id,thread_id:metadata?.thread_action==="new_ephemeral"?null:r.thread,status:r.status,mode:r.mode,elapsed_ms:(r.ended??Date.now())-r.started,...result};
   }
@@ -175,6 +176,10 @@ export class Jobs {
     this.live.set(id,{controller,done});
     return this.get(id,input.wait_seconds??20);
   }
+  private safePreview(root:string,text:string,title?:string,projectless?:boolean){
+    if(projectless || isProjectlessDirectory(root) || !this.preview)return undefined;
+    try{return this.preview(root,text,title);}catch{return undefined;}
+  }
   private async perform(id:string,mode:"review"|"execute",input:Input,root:string,signal:AbortSignal,queueEligible:boolean){
     let thread=input.thread_id,mutated=false;
     const claim=(cwd:string,value?:string)=>{
@@ -214,7 +219,8 @@ export class Jobs {
         try{
           const r=await this.run({...input,workspaceRoot:root,mode,thread_id:input.ephemeral?undefined:thread,claim,recordModel,activity,sideEffect:()=>{mutated=true;}},signal);
           thread=r.thread_id;
-          out={turn_id:r.turn_id??turnId,final_response:r.final_response,truncated:r.truncated,title:r.title,model_used:r.model_used,attached_files:input.projectless && !isProjectlessDirectory(root) ? [] : attachments(root,r.final_response)};
+          const shared_preview=this.safePreview(root,r.final_response,r.title,input.projectless);
+          out={turn_id:r.turn_id??turnId,final_response:r.final_response,truncated:r.truncated,title:r.title,model_used:r.model_used,attached_files:input.projectless && !isProjectlessDirectory(root) ? [] : attachments(root,r.final_response),...(shared_preview?{shared_preview}:{})};
           status="completed";break;
         }catch(e){
           if(e instanceof ReviewError)thread=e.thread_id??thread;
@@ -257,7 +263,8 @@ export class Jobs {
     let status="completed",out:Record<string,unknown>;
     try{
       const result=await this.run.queue!.track(d,signal,(p,t)=>this.saveQueuePhase(id,d,p,t));
-      out={...result,attached_files:d.projectless && !isProjectlessDirectory(d.cwd) ? [] : attachments(d.cwd,result.final_response)};
+      const shared_preview=this.safePreview(d.cwd,result.final_response,undefined,d.projectless);
+      out={...result,attached_files:d.projectless && !isProjectlessDirectory(d.cwd) ? [] : attachments(d.cwd,result.final_response),...(shared_preview?{shared_preview}:{})};
     }catch(error){
       // The next service process resumes this same read-only tracker.
       if(this.stopping && signal.aborted)return;

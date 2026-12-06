@@ -2,7 +2,7 @@ import path from "node:path";
 import { realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { profiles, rules } from "./config.js";
+import { profiles, rules, type RuleMode } from "./config.js";
 import { directoryKey, exposedDirectory, isProjectlessDirectory, isProjectlessRepo, PROJECTLESS_REPO, projectCatalog, projectlessWorkspaceRoot, repoLabel, resolveProjectPath, wslPathVariants } from "./projects.js";
 import { withAppServer, type Rpc } from "./stdio.js";
 import type { GetAccountResponse } from "./generated/app-server-schema/v2/GetAccountResponse";
@@ -15,13 +15,13 @@ import type { ThreadTurnsListResponse } from "./generated/app-server-schema/v2/T
 import type { Turn } from "./generated/app-server-schema/v2/Turn";
 import type { ThreadItem } from "./generated/app-server-schema/v2/ThreadItem";
 
-interface StartInput {repo?:string;include_rules?:boolean}
+interface StartInput {repo?:string;include_rules?:boolean;mode?:RuleMode}
 type Summary = {thread_id:string;title:string|null;repo:string;status:string;updated_at:string};
 const runFile = promisify(execFile);
 type Catalog = ReturnType<typeof projectCatalog>;
 type Project = Catalog["projects"][number];
 
-async function recentThreads(rpc:Pick<Rpc,"request">,projects:Project[],limit:number,catalog:Catalog,includeProjectless=false):Promise<Summary[]> {
+async function recentThreads(rpc:Pick<Rpc,"request">,projects:Project[],limit:number,catalog:Catalog,includeProjectless=false,searchTerm?:string):Promise<Summary[]> {
   const isolationRoot=includeProjectless && catalog.mode==="all" ? projectlessWorkspaceRoot() : undefined;
   const roots = new Map<string,string>();
   const dirs = new Set<string>();
@@ -46,17 +46,20 @@ async function recentThreads(rpc:Pick<Rpc,"request">,projects:Project[],limit:nu
   if(!dirs.size && !isolationRoot)return [];
   const results:Summary[]=[];
   const seen=new Set<string>();
+  const needle=searchTerm?.trim().toLowerCase();
   let cursor:string|null=null;
-  for(let page=0;page<(isolationRoot ? 3 : 1);page++){
+  for(let page=0;page<(isolationRoot || needle ? 3 : 1);page++){
     const batch:ThreadListResponse=await rpc.request("thread/list",{
       ...(isolationRoot ? {cursor} : {cwd:[...dirs]}),
-      sortKey:"updated_at",sortDirection:"desc",limit:isolationRoot ? 50 : limit,useStateDbOnly:true,
+      ...(searchTerm?.trim() ? {searchTerm:searchTerm.trim()} : {}),
+      sortKey:"updated_at",sortDirection:"desc",limit:isolationRoot || needle ? 50 : limit,useStateDbOnly:true,
       sourceKinds:["cli","vscode","exec","appServer","unknown"]
     } satisfies ThreadListParams);
     for(const t of batch.data){
       const repo=roots.get(directoryKey(t.cwd)) ??
         (isolationRoot && isProjectlessDirectory(t.cwd,catalog,isolationRoot) ? PROJECTLESS_REPO : undefined);
       if(!repo || seen.has(t.id))continue;
+      if(needle && !(t.name ?? "").toLowerCase().includes(needle))continue;
       results.push({thread_id:t.id,title:t.name?.slice(0,200) ?? null,repo,status:t.status.type,
         updated_at:new Date(t.updatedAt*1000).toISOString()});
       seen.add(t.id);
@@ -115,7 +118,8 @@ function historyPage(turns:Turn[],offset:number){
 }
 
 interface ProjectInput {
-  repo:string;
+  repo?:string;
+  query?:string;
   limit?:number;
   thread_id?:string;
   view?:"full"|"outline";
@@ -125,10 +129,19 @@ interface ProjectInput {
   anchor_turn_id?:string;
 }
 export function createGetProject(executable:string) {
-  return async ({repo,limit=20,thread_id,view="full",cursor,offset=0,last_turns,anchor_turn_id}:ProjectInput,signal?:AbortSignal)=>{
+  return async ({repo,query,limit=20,thread_id,view="full",cursor,offset=0,last_turns,anchor_turn_id}:ProjectInput,signal?:AbortSignal)=>{
     const catalog=projectCatalog();
-    const projectless=isProjectlessRepo(repo,catalog);
-    const project=catalog.byName.get(repoLabel(repo));
+    if (!repo && !query) throw new Error("UNKNOWN_REPO");
+    if (thread_id && (!repo || query !== undefined)) throw new Error(!repo ? "UNKNOWN_REPO" : "INVALID_PROJECT_VIEW");
+    if (!repo && query) {
+      if (view === "outline" || cursor !== undefined || offset || last_turns || anchor_turn_id) throw new Error("INVALID_PROJECT_VIEW");
+      const warnings:string[]=[];
+      const recent_threads=await withAppServer(executable,process.cwd(),signal,10000,
+        rpc=>recentThreads(rpc,catalog.projects,limit,catalog,catalog.mode==="all",query)).catch(()=>{warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
+      return {query,recent_threads,warnings};
+    }
+    const projectless=isProjectlessRepo(repo!,catalog);
+    const project=catalog.byName.get(repoLabel(repo!));
     if (!project && !projectless) throw new Error("UNKNOWN_REPO");
     if ((view==="outline" && (!thread_id || offset || last_turns || anchor_turn_id)) ||
       (cursor!==undefined && view!=="outline"))throw new Error("INVALID_PROJECT_VIEW");
@@ -173,8 +186,8 @@ export function createGetProject(executable:string) {
     }
     const warnings:string[]=[];
     const recent_threads=await withAppServer(executable,process.cwd(),signal,10000,
-      rpc=>recentThreads(rpc,project ? [{...project,path:cwd}] : [],limit,catalog,projectless)).catch(()=>{warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
-    return {name,aliases,note,recent_threads,warnings};
+      rpc=>recentThreads(rpc,project ? [{...project,path:cwd}] : [],limit,catalog,projectless,query)).catch(()=>{warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
+    return {name,aliases,note,...(query ? {query} : {}),recent_threads,warnings};
   };
 }
 export type ProjectTool = ReturnType<typeof createGetProject>;
@@ -185,8 +198,9 @@ export function createStart(executable:string) {
     const projectless=input.repo!==undefined && isProjectlessRepo(input.repo,catalog);
     const selected = input.repo === undefined ? undefined : byName.get(repoLabel(input.repo));
     if (input.repo !== undefined && !selected && !projectless) throw new Error("UNKNOWN_REPO");
+    const mode:RuleMode = input.mode ?? "chat";
     const result = {
-      ...(input.include_rules === false ? {} : {workflow_rules:rules()}),
+      ...(input.include_rules === false ? {} : {mode,workflow_rules:rules(mode)}),
       repos:projects.map(({name,aliases,note})=>({name,aliases,note})),
       profiles:profiles(),
       recent_threads:[] as Summary[],

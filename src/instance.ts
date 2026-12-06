@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { createServer, request } from "node:http";
+import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import path from "node:path";
 import { dataDirectoryLocked } from "./runtime.js";
@@ -20,7 +20,7 @@ export function readInstance(data:string):Instance|undefined {
   }
 }
 
-function controlAddress(data:string,token:string) {
+export function controlAddress(data:string,token:string) {
   const name="codex-mcp-"+token.slice(0,24);
   if(process.platform==="win32") return "\\\\.\\pipe\\"+name;
   for(const directory of [realpathSync.native(data),"/tmp"]){
@@ -46,7 +46,12 @@ export function clearInstanceRecord(data:string) {
   unlinkIfPresent(registry(data));
 }
 
-export async function publishInstance(data:string,port:number,issueApprovalCode:(requestId:string)=>string|undefined,stop:()=>void) {
+export interface InstanceExtras {
+  clearViews?: () => number;
+  handleLocalMcp?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+}
+
+export async function publishInstance(data:string,port:number,issueApprovalCode:(requestId:string)=>string|undefined,stop:()=>void,extras?:InstanceExtras) {
   clearInstanceRecord(data);
   const instance:Instance={pid:process.pid,port,token:randomBytes(24).toString("hex")};
   const address=controlAddress(data,instance.token);
@@ -66,6 +71,13 @@ export async function publishInstance(data:string,port:number,issueApprovalCode:
       const code=issueApprovalCode(approval[1]);
       if(code)res.end(code);
       else res.writeHead(404).end();
+    }else if(req.method==="POST" && req.url==="/clear-views" && state==="ready"){
+      const cleared=extras?.clearViews?.() ?? 0;
+      res.end(JSON.stringify({cleared}));
+    }else if(req.url==="/mcp/local" && state==="ready" && extras?.handleLocalMcp){
+      if(req.method==="GET"){res.writeHead(405,{Allow:"POST"}).end();return;}
+      if(req.method==="POST"){void extras.handleLocalMcp(req,res);return;}
+      res.writeHead(405).end();
     }else if(req.method==="POST" && req.url==="/stop"){
       const initiate=state==="ready";
       state="stopping";
@@ -95,7 +107,7 @@ export async function publishInstance(data:string,port:number,issueApprovalCode:
   }
 }
 
-export function callInstance(data:string,instance:Instance,operation:"status"|"stop"|{approvalRequest:string}) {
+export function callInstance(data:string,instance:Instance,operation:"status"|"stop"|"clear-views"|{approvalRequest:string}) {
   const approval=typeof operation==="object";
   const route=approval?"/approval-code/"+encodeURIComponent(operation.approvalRequest):"/"+operation;
   return new Promise<string>((resolve,reject)=>{
@@ -103,7 +115,7 @@ export function callInstance(data:string,instance:Instance,operation:"status"|"s
     const req=request({
       socketPath:controlAddress(data,instance.token),path:route,
       method:operation==="status"?"GET":"POST",
-      headers:{authorization:instance.token},signal:AbortSignal.timeout(1000)
+      headers:{authorization:instance.token},signal:AbortSignal.timeout(5000)
     },res=>{
       let text="";
       res.setEncoding("utf8");

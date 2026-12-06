@@ -5,6 +5,11 @@ import {BridgePreflightError,Jobs} from "./jobs.js";
 import {fileError,listFiles,readFile,writeFile} from "./file-ops.js";
 import {resolveProjectPath} from "./projects.js";
 import type {StartTool,ProjectTool} from "./start.js";
+import type { MediaItemInput } from "./media.js";
+export interface MediaOps {
+  createMediaView(root: string, items: MediaItemInput[], title?: string): unknown;
+  createUploadTicket(root: string, opts: { filename?: string; target_path?: string; overwrite?: boolean; max_bytes?: number }): unknown;
+}
 const str=z.string().trim().min(1).max(512);
 const wait=(max:number)=>z.number().int().min(0).max(max).default(20)
   .describe("最多等待的秒数，默认 20，范围 0–"+max+"。传 0 立即返回当前状态。");
@@ -16,7 +21,7 @@ function reply(value:unknown){
   const result={content:[{type:"text" as const,text}]};
   if(Buffer.byteLength(JSON.stringify(result))<=126*1024)return result;
   const r=value as Record<string,unknown>;
-  return {content:[{type:"text" as const,text:JSON.stringify({job_id:r.job_id,thread_id:r.thread_id,status:r.status,path:r.path,truncated:true,error:"response_budget_exceeded",content:typeof r.content==="string"?r.content.slice(0,8192):undefined,final_response:typeof r.final_response==="string"?r.final_response.slice(0,8192):undefined})}]};
+  return {content:[{type:"text" as const,text:JSON.stringify({job_id:r.job_id,thread_id:r.thread_id,status:r.status,path:r.path,next_offset:r.next_offset,shared_preview:r.shared_preview,truncated:true,error:"response_budget_exceeded",content:typeof r.content==="string"?r.content.slice(0,8192):undefined,final_response:typeof r.final_response==="string"?r.final_response.slice(0,8192):undefined})}]};
 }
 function safe<T>(fn:()=>T|Promise<T>){
   return Promise.resolve().then(fn).then(reply).catch(e=>({isError:true,content:[{type:"text" as const,text:JSON.stringify({
@@ -28,7 +33,7 @@ function annotations(title:string,readOnlyHint:boolean,destructiveHint=false,ide
   return {title,readOnlyHint,destructiveHint,idempotentHint,openWorldHint};
 }
 export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:boolean,getProject:ProjectTool,manage:ThreadManagement,
-  restartBridge?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>){
+  restartBridge?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>,media?:MediaOps,localOnly=false){
   const input={
     prompt:z.string().trim().min(1).max(32768).describe("交给 Codex 的任务和验收要求。"),
     repo:repoName.optional().describe("项目全称或别名。续接时省略可按线程归属识别，新任务省略则使用默认项目。"),
@@ -46,9 +51,10 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
   };
   const access=()=>{if(!full)throw Error("RELINK_REQUIRED");};
   server.registerTool("codex_get_project",{
-    description:"查看项目与最近会话，或按 thread_id 阅读历史正文和分叉所需的轮次目录。",
+    description:"查看项目与最近会话，按关键词跨项目搜索会话标题，或按 thread_id 阅读历史正文和分叉所需的轮次目录。",
     inputSchema:{
-      repo:repoName,
+      repo:repoName.optional().describe("项目全称或别名。提供 query 跨项目搜索会话标题时可省略。"),
+      query:z.string().trim().min(1).max(200).optional().describe("按关键词子串过滤会话标题；省略 repo 时跨全部开放项目检索。"),
       limit:z.number().int().min(1).max(50).default(20).describe("最近会话或 outline 每页的最大条数，默认 20。"),
       thread_id:threadId.optional().describe("查看线程历史时指定 thread_id，省略时返回项目摘要。"),
       view:z.enum(["full","outline"]).default("full").describe("full 返回正文，outline 返回由新到旧的轮次预览，须提供 thread_id。"),
@@ -95,6 +101,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       return result.runtime;
     });
   }));
+  if(localOnly)return;
   server.registerTool("repo_list_files",{
     description:"按相对路径浏览项目目录，排除敏感项、链接和非普通文件。",
     inputSchema:{
@@ -123,5 +130,31 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
   },annotations:annotations("写入交接文件",true,true,false)},a=>safe(async()=>{
     access();jobs.assertMutable();const dir=await resolveProjectPath(a.repo);jobs.assertMutable();jobs.assertFree(dir);return writeFile(dir,a.filename,a.content,a.overwrite);
   }));
+  if(media){
+    server.registerTool("repo_preview",{
+      description:"为仓库内 1–12 个多媒体或文档文件创建持久动态预览视图，返回短链 view_url、现成 canvas_html 与原始下载 raw_url。",
+      inputSchema:{
+        repo:repoName.optional().describe("项目全称或别名，省略时使用默认项目。"),
+        title:z.string().trim().min(1).max(200).optional().describe("预览页顶部标题，省略时取首个文件名。"),
+        items:z.array(z.object({
+          path:str.describe("相对仓库根的文件路径。"),
+          caption:z.string().trim().min(1).max(500).optional().describe("可选的单文件动态说明文字。")
+        })).min(1).max(12).describe("要装配进预览页的 1–12 个文件清单。")
+      },annotations:annotations("生成多媒体预览",true)
+    },a=>safe(async()=>media.createMediaView(await resolveProjectPath(a.repo),a.items,a.title)));
+    server.registerTool("repo_upload_url",{
+      description:"签发一次性预授权文件回传 URL（15 分钟有效，上限 100 MiB），供 Task VM 用 curl -T 将文件原子写入本机仓库。",
+      inputSchema:{
+        repo:repoName.optional().describe("项目全称或别名，省略时使用默认项目。"),
+        filename:str.optional().describe("默认暂存文件名（不含子目录），省略 target_path 时写入 .ai-handoff/uploads/<filename>。"),
+        target_path:str.optional().describe("显式指定的项目内相对落盘路径；指定时默认 overwrite=false。"),
+        overwrite:z.boolean().optional().describe("是否允许覆盖同名文件。默认暂存箱为 true，显式 target_path 为 false。"),
+        max_bytes:z.number().int().min(1).max(100*1024*1024).optional().describe("允许上传的最大字节数，上限 100 MiB。")
+      },annotations:annotations("签发文件回传链接",true,true,false)
+    },a=>safe(async()=>{
+      access();jobs.assertMutable();const dir=await resolveProjectPath(a.repo);jobs.assertMutable();jobs.assertFree(dir);
+      return media.createUploadTicket(dir,a);
+    }));
+  }
 }
 

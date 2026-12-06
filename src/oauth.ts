@@ -8,16 +8,22 @@ const random = () => randomBytes(32).toString("base64url");
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
 const same = (a: string, b: string) => timingSafeEqual(Buffer.from(digest(a)), Buffer.from(digest(b)));
 const approvalAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const approvalLifetime = 120_000;
+const approvalLifetime = 300_000;
+const txLifetime = 900_000;
 const maxApprovalAttempts = 5;
 const now = () => Math.floor(Date.now() / 1000);
 const hosts = new Set(["oauth-redirect", "oauth-redirect-test", "oauth-redirect-sandbox"]
   .map(host => host + ".googleusercontent.com"));
+const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const redirect = z.string().max(2048).refine(uri => {
   try {
     const u = new URL(uri);
-    return hosts.has(u.hostname) && /^\/[ra]\/[A-Za-z0-9._~-]+$/.test(u.pathname)
-      && u.href === "https://" + u.hostname + u.pathname && u.href === uri;
+    if (u.protocol === "https:" && hosts.has(u.hostname) && /^\/[ra]\/[A-Za-z0-9._~-]+$/.test(u.pathname)
+      && u.href === "https://" + u.hostname + u.pathname && u.href === uri) return true;
+    if (u.protocol === "http:" && loopbackHosts.has(u.hostname) && !u.username && !u.password && !u.search && !u.hash
+      && /^\/[A-Za-z0-9._~/-]*$/.test(u.pathname) && !u.pathname.split("/").includes("..")
+      && (u.port === "" || (Number(u.port) >= 1 && Number(u.port) <= 65535)) && u.href === uri) return true;
+    return false;
   } catch { return false; }
 });
 const method = z.enum(["none", "client_secret_basic", "client_secret_post"]);
@@ -59,7 +65,7 @@ function codePage(res: Response, status: number, nonce: string, requestId: strin
         <button class="copy-button" id="copy-prompt" type="button" hidden>复制这句话</button>
       </div>
       <p class="copy-feedback" id="copy-feedback" role="status"></p>
-      <p id="code-help">Codex 复制授权码后，将它粘贴到下方。授权码最长有效 2 分钟，只能用一次。</p>
+      <p id="code-help">Codex 复制授权码后，将它粘贴到下方。授权码最长有效 5 分钟，只能用一次。</p>
     </section>
     <form method="post" action="/oauth/authorize">
       <input type="hidden" name="nonce" value="${escapeHtml(nonce)}">
@@ -117,7 +123,8 @@ export function installOAuth(app: express.Express, db: DatabaseSync, base: strin
     const issued=Date.now();
     if(!tx || tx.expires<=issued) return;
     const code=Array.from(randomBytes(8),byte=>approvalAlphabet[byte & 31]).join("");
-    tx.approval={hash:approvalHash(requestId,code),expires:Math.min(tx.expires,issued+approvalLifetime),attempts:0};
+    tx.expires=Math.max(tx.expires,issued+approvalLifetime);
+    tx.approval={hash:approvalHash(requestId,code),expires:issued+approvalLifetime,attempts:0};
     return code;
   }
   function cleanup() {
@@ -140,9 +147,9 @@ export function installOAuth(app: express.Express, db: DatabaseSync, base: strin
   app.get("/oauth/style.css", (_req,res)=>res.type("css").sendFile(stylesheet));
   app.get("/oauth/copy.js", (_req,res)=>res.type("js").sendFile(copyScript));
   app.get(["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp/v1"],
-    (_req, res) => { res.json({resource, authorization_servers:[base], bearer_methods_supported:["header"],resource_logo_uri:base+"/codex-remote.png"}); });
+    (_req, res) => { res.set("Cache-Control","no-store").json({resource, authorization_servers:[base], bearer_methods_supported:["header"],resource_logo_uri:base+"/codex-remote.png"}); });
   app.get("/.well-known/oauth-authorization-server", (_req, res) => {
-    res.json({issuer:base, authorization_endpoint:base+"/oauth/authorize", token_endpoint:base+"/oauth/token",
+    res.set("Cache-Control","no-store").json({issuer:base, authorization_endpoint:base+"/oauth/authorize", token_endpoint:base+"/oauth/token",
       registration_endpoint:base+"/oauth/register", revocation_endpoint:base+"/oauth/revoke",
       response_types_supported:["code"], grant_types_supported:["authorization_code","refresh_token"],
       code_challenge_methods_supported:["S256"], token_endpoint_auth_methods_supported:method.options});
@@ -168,13 +175,14 @@ export function installOAuth(app: express.Express, db: DatabaseSync, base: strin
     const nonce = random(), cookie = random();
     let requestId:string;
     do {requestId=randomBytes(6).toString("hex").toUpperCase();} while(pending.has(requestId));
-    pending.set(requestId,{params:p,browserHash:digest(nonce+cookie),expires:Date.now()+300_000});
-    res.cookie(cookieName,cookie,{secure:true,httpOnly:true,sameSite:"lax",path:"/",maxAge:300000});
+    pending.set(requestId,{params:p,browserHash:digest(nonce+cookie),expires:Date.now()+txLifetime});
+    res.cookie(cookieName+"_"+requestId,cookie,{secure:true,httpOnly:true,sameSite:"lax",path:"/",maxAge:txLifetime});
     return codePage(res,200,nonce,requestId,p.redirect_uri);
   });
   app.post("/oauth/authorize", budget(10), (req, res) => {
-    const cookie = req.headers.cookie?.split(/;\s*/).find(v=>v.startsWith(cookieName+"="))?.slice(cookieName.length+1);
     const {request_id:requestId,nonce,approval_code:submitted}=req.body??{};
+    const reqCookieName=typeof requestId==="string" ? cookieName+"_"+requestId : cookieName;
+    const cookie = req.headers.cookie?.split(/;\s*/).find(v=>v.startsWith(reqCookieName+"="))?.slice(reqCookieName.length+1);
     const tx=typeof requestId==="string"?pending.get(requestId):undefined;
     if(!tx || typeof nonce!=="string" || !cookie || !same(digest(nonce+cookie),tx.browserHash)){
       if(prefersHtml(req))return res.status(400).type("html").send(approvalPage("授权连接到本地 Codex",
@@ -196,9 +204,9 @@ export function installOAuth(app: express.Express, db: DatabaseSync, base: strin
       if(prefersHtml(req))return codePage(res,403,nonce,requestId,tx.params.redirect_uri,denied);
       return invalid(res,"access_denied",403);
     }
-    pending.delete(requestId); res.clearCookie(cookieName,{path:"/",secure:true,httpOnly:true,sameSite:"lax"});
+    pending.delete(requestId); res.clearCookie(reqCookieName,{path:"/",secure:true,httpOnly:true,sameSite:"lax"});
     const p = tx.params, code = random();
-    db.prepare("INSERT INTO codes VALUES(?,?,?,?,?,?)").run(digest(code),p.client_id,p.redirect_uri,p.code_challenge,resource,now()+300);
+    db.prepare("INSERT INTO codes VALUES(?,?,?,?,?,?)").run(digest(code),p.client_id,p.redirect_uri,p.code_challenge,resource,now()+600);
     db.prepare("INSERT INTO m1_codes VALUES(?)").run(digest(code));
     const u = new URL(p.redirect_uri); u.searchParams.set("code",code);
     if (p.state !== undefined) u.searchParams.set("state",p.state);

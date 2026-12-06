@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { bridgeHealth, callInstance, clearInstanceRecord, readInstance, verifiedInstance } from "./instance.js";
 import { bridgeChildEnv, bridgePort, dataDirectory, dataDirectoryLocked, loadBridgeEnv, lockDataDirectory, projectRoot } from "./runtime.js";
 
-const usage="npm run ctl -- start|stop|restart|status|logs [--lines|-n N]|copy-code <connection-id>";
+const usage="npm run ctl -- start|stop|restart|status|logs [--lines|-n N]|copy-code <connection-id>|clear-views";
 const logNames=["service.log","service-error.log"];
 
 async function waitFor<T>(ms:number,check:()=>Promise<T|undefined>|T|undefined) {
@@ -152,10 +153,30 @@ async function copyApprovalCode(data:string,requestId:string) {
   throw new Error("Clipboard unavailable. Check the desktop session and platform clipboard command.");
 }
 
+async function clearViews(data:string) {
+  const active=await verifiedInstance(data);
+  if(active?.state==="ready"){
+    const {cleared}=JSON.parse(await callInstance(data,active.entry,"clear-views")) as {cleared:number};
+    console.log("Cleared "+cleared+" media view(s) on the running bridge.");
+    return;
+  }
+  const dbPath=path.join(data,"oauth.sqlite");
+  if(!existsSync(dbPath)){console.log("Cleared 0 media view(s).");return;}
+  const release=lockDataDirectory(data);
+  try{
+    const db=new DatabaseSync(dbPath);
+    try{
+      const exists=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_views'").get();
+      const cleared=exists ? Number(db.prepare("DELETE FROM media_views").run().changes) : 0;
+      console.log("Cleared "+cleared+" media view(s).");
+    }finally{db.close();}
+  }finally{release();}
+}
+
 try {
   const [action,...options]=process.argv.slice(2);
   const from=action==="restart" && options[0]==="--bridge-from";
-  if(!["start","stop","restart","status","logs","copy-code"].includes(action) ||
+  if(!["start","stop","restart","status","logs","copy-code","clear-views"].includes(action) ||
     (options.length && action!=="logs" && action!=="copy-code" && !from))throw new Error(usage);
   if(action==="copy-code" && (options.length!==1 || !/^[a-f0-9]{12}$/i.test(options[0])))throw new Error(usage);
   loadBridgeEnv();
@@ -175,6 +196,7 @@ try {
   if(action==="status")await status(data,port);
   if(action==="logs")logs(data,options);
   if(action==="copy-code")await copyApprovalCode(data,options[0].toUpperCase());
+  if(action==="clear-views")await clearViews(data);
 }catch(error){
   console.error(error instanceof Error ? error.message : "Bridge control failed.");
   process.exitCode=1;

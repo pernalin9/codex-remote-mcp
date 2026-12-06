@@ -136,8 +136,10 @@ try {
 check("config/profiles.json",()=>Object.keys(profiles()).length+" profiles.",
   "Fill config/profiles.json with valid model IDs and reasoning settings, including default and coding.");
 check("config/gemini-instructions.md + config/user-instructions.md",()=>{
-  const {text,userLoaded}=readWorkflowRules();
-  const userStatus=userLoaded ? "loaded" : "skipped (missing or blank)";
-  return "System rules loaded; optional user rules "+userStatus+". Combined: "+[...text].length+" / 10000 characters.";
-},"Check that the required system rules are nonempty, the optional user rules are readable if present, and the combined rules have at most 10000 characters.");
+  const summary=(["chat","task","local"] as const).map(mode=>{
+    const {text,userLoaded}=readWorkflowRules(mode);
+    return `${mode}:${[...text].length}${userLoaded?"(+user)":""}`;
+  });
+  return "All modes validated (<=10000 chars each): "+summary.join(", ")+".";
+},"Check that the required system rules are nonempty, the optional user rules are readable if present, and each mode's combined rules have at most 10000 characters.");
 await Promise.all([inspectCodex(),inspectPort()]);

@@ -46,22 +46,24 @@
 
 ## 四、文件与多模态边界
 
-- **上传文件局限**：在 Gemini 网页端直接上传的原始图片、PDF、表格等非纯文本文件，Gemini 只能理解其内容，**无法把原始二进制写入本地磁盘**。若需要 Codex 修改原件，请先把文件放进对应项目目录再告知路径。
-- **本地多模态读取**：`repo_read_file` 仅读取纯文本（支持 UTF-8 与 UTF-16 BOM，自动拦截二进制/PDF 防止乱码灌上下文）；仓库内已有的图片可通过 `local_images` 参数交由 Codex 本地识图，PDF/表格等交由 Codex 在本地解析后回传结构化摘要。
+- **多模态展示与双向流转（v0.6.0+）**：远程模式提供 `repo_preview`（生成 12 位短码持久动态预览页 `/v/:id` 与 Range 原始流 `/f/:id/:idx`，支持图片缩放/双图对比、内置 `pdfjs-dist` PDF 渲染、音视频播放、CSV/Markdown 预览、Office 下载卡与文件缺失占位降级）及 `repo_upload_url`（15 分钟一次性预授权 `PUT` / 单文件 `multipart` 回传通道，默认落 `.ai-handoff/uploads/`，显式路径默认 `overwrite=false` 并拦截可执行后缀）。Codex 回复中声明 `[[PREVIEW_FILE: relative/path | 说明]]` 会随任务结果自动生成预览。
+- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 10 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具。
+- **本地纯文本读取**：`repo_read_file` 仅读取纯文本（支持 UTF-8 与 UTF-16 BOM，自动拦截二进制/PDF 防止乱码灌上下文）；仓库内图片可通过 `local_images` 参数交由 Codex 本地识图。
 
 ---
 
-## 五、工具能力一览（共 13 个工具）
+## 五、工具能力一览（远程 15 个 / 本地直连 10 个）
 
 | 工具 | 用途 |
 |---|---|
-| `codex_start` | `@codex` 开场入口：返回热加载规则、项目列表、模型档位、最近会话与运行状态 |
-| `codex_get_project` | 查看指定项目详情与会话列表；传 `thread_id` 只读会话正文，支持 `view="outline"` 轮次目录、`last_turns` 末尾读取与游标分页 |
+| `codex_start` | 开场入口：按 `mode`（`chat` / `task` / `local`）返回热加载规则、项目列表、模型档位、最近会话与运行状态 |
+| `codex_get_project` | 查看指定项目详情与会话列表，支持传 `query` 跨项目按标题搜索会话；传 `thread_id` 只读会话正文（`outline` / `last_turns`） |
 | `codex_fork` / `codex_rename_thread` | 遇桌面端占用（`THREAD_BUSY`）或需剪枝时从指定已完成轮次创建持久分支（`[Gem][Fork]`） / 重命名会话 |
 | `codex_review` / `codex_execute` | 发起只读评审（支持 `ephemeral=true` 临时探针） / 仓库写任务；支持 `local_images` 本地识图与按需开启 `network_access`。已获授权的白名单项目可对单次执行传 `full_access=true` |
-| `codex_get_result` / `codex_list_jobs` | 轮询任务进度（支持最长 50s 等待、返回 `steps_completed` 与 `latest_note` 及长正文 `next_offset` 续读） / 按项目或线程查询任务清单 |
-| `codex_cancel_task` / `codex_restart_server` | 中止指定运行中任务 / 默认重置 Codex `app-server`。传 `scope="bridge"` 会排空任务并隔离预检，发送受理响应后才重启桥接并重载 `.env`。重试同一次请求时沿用 `idempotency_key` |
-| `repo_list_files` / `repo_read_file` / `repo_write_file` | 安全枚举目录 / 按行或关键词读纯文本（含 UTF-16 支持与敏感黑名单拦截） / 在 `.ai-handoff/` 内原子写入交接文件 |
+| `codex_get_result` / `codex_list_jobs` | 轮询任务进度（支持最长 50s 等待、返回 `steps_completed`、`latest_note`、`shared_preview` 与长正文 `next_offset` 续读） / 按项目或线程查询任务清单 |
+| `codex_cancel_task` / `codex_restart_server` | 中止指定运行中任务 / 默认重置 Codex `app-server`。传 `scope="bridge"` 会排空任务并隔离预检，发送受理响应后才重启桥接并重载 `.env` |
+| `repo_list_files` / `repo_read_file` / `repo_write_file` | 仅远程暴露：安全枚举目录 / 按行或关键词读纯文本 / 在 `.ai-handoff/` 内原子写入交接文件 |
+| `repo_preview` / `repo_upload_url` | 仅远程暴露：创建 12 位短码持久多媒体预览与原始流链接 / 签发 15 分钟一次性文件回传 URL |
 
 普通文本续接默认启用桌面队列兜底。桥接先尝试正常续接，遇桌面写锁时可追加到已开放项目的原会话，沿用其模型、推理强度与权限，已有待处理消息也可继续排队。只有在可读的最新会话设置明确为只读而本次要求写入，或明确离线而本次要求联网时，才拒绝该次队列提交。指定模型或推理强度、带本地图片或启用全访问的请求跳过队列。需要严格固定本轮设置时传 `allow_queue=false`，受限只读 OAuth 客户端无法使用队列。建议续接时传稳定的 `idempotency_key`，按同一 `job_id` 查询进度。桥接按客户端消息 ID 查回原轮次，前 30 秒每 2 秒查一次，此后每 5 秒查一次，最多跟踪 30 分钟，重启后恢复跟踪。取消跟踪、超时或回执不明时，桌面仍可能执行。收到 `CHECK_ORIGINAL_THREAD` 时应核对原会话，收到 `QUEUE_NOT_SUBMITTED` 时可按任务类型分叉。
 
@@ -69,7 +71,7 @@
 
 ## 六、安全与隐私说明
 
-- 服务仅监听回环地址 `127.0.0.1`，公网走 HTTPS 与 OAuth 2.1（PKCE）。本机控制通道为当前授权请求签发 8 位短码，最长有效两分钟，五次输错后需要重新生成，成功即作废。SQLite 仅保存令牌哈希。
+- 服务仅监听回环地址 `127.0.0.1`，公网走 HTTPS 与 OAuth 2.1（PKCE）。本机控制通道为当前授权请求签发 8 位短码，最长有效五分钟，五次输错后需要重新生成，成功即作废。SQLite 仅保存令牌哈希。
 - 桥接直接发起的轮次按评审或执行显式下发模型、推理强度和沙箱策略，沙箱默认断网，可按轮开启。桌面队列续接沿用桌面会话设置。
 - 普通执行使用桥接数据目录下的 `sandbox-tmp`。启用 `full_access=true` 的执行以桥接进程账户权限运行，终端也具有该账户的网络权限。桥接直接发起的评审使用只读沙箱，完整授权连接可由 Auto Review 审批单条沙箱外操作，旧版只读连接禁用审批。
 - 敏感路径（`.git`、`.env*`、私钥/证书、密码文件、`.codex/auth.json`）在目录枚举、文本读取、附件展开与图片校验中均默认拦截。

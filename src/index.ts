@@ -40,6 +40,9 @@ try {
     const app = createApp(db,base,createReviewer(exe),createStart(exe),createGetProject(exe),threadManagement(exe),
       preflight?undefined:bridgeRestartOperations(data));
     const server = app.listen(port,"127.0.0.1");
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
+    server.requestTimeout = 0;
     const stopping=Promise.withResolvers<void>();
     const shutdown=()=>stopping.resolve();
     process.on("SIGTERM",shutdown);
@@ -54,7 +57,10 @@ try {
       if(!preflight)app.locals.jobs.recover();
       const address=server.address();
       if(!address || typeof address==="string")throw new Error("Missing loopback listener.");
-      unpublish=await publishInstance(data,address.port,app.locals.issueApprovalCode,shutdown);
+      unpublish=await publishInstance(data,address.port,app.locals.issueApprovalCode,shutdown,{
+        clearViews:app.locals.clearMediaViews,
+        handleLocalMcp:app.locals.handleLocalMcp
+      });
       console.info("Listening at 127.0.0.1:"+address.port);
       await stopping.promise;
     } finally {

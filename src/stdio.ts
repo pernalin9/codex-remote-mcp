@@ -93,7 +93,7 @@ function openServer(exe:string,cwd:string,sandboxTmp?:string,experimental=false)
       const timer=setTimeout(()=>fail("APP_SERVER_TIMEOUT"),timeoutMs);
       try {
         if(!initialized){
-          await request("initialize",{clientInfo:{name:"codex_remote_mcp",title:"Gemini Codex Bridge",version:"0.5.0"},capabilities:experimental?{experimentalApi:true,requestAttestation:false}:null} satisfies InitializeParams);
+          await request("initialize",{clientInfo:{name:"codex_remote_mcp",title:"Gemini Codex Bridge",version:"0.6.0"},capabilities:experimental?{experimentalApi:true,requestAttestation:false}:null} satisfies InitializeParams);
           notify({method:"initialized",params:{}});initialized=true;
         }
         return await run({request,notify,onNotice:fn=>{listener=fn;},until:work=>Promise.race([work,failed.promise])});
