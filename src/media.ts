@@ -344,7 +344,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       view_id: id,
       view_url,
       canvas_html: buildCanvasHtml(view_url, cleanTitle ?? path.basename(stored[0].path)),
-      usage_hint: "请打开 Canvas（画布），将 canvas_html 作为单文件 HTML 可交互页面直接预览/实时渲染，并在对话正文附 view_url 超链接；若当前未开启 Canvas 工具，勿在正文贴裸 HTML 代码，仅给 view_url 并提示用户开启 Canvas。",
+      usage_hint: "请打开 Canvas（画布），将 canvas_html 作为单文件 HTML 可交互页面直接预览/实时渲染，并在对话正文附 view_url 超链接；若当前轮次未激活 Canvas，勿在正文贴裸 HTML 代码，仅给 view_url 并提示用户可回复「用 Canvas 预览」或在输入框菜单点击 More tools → Canvas 开启。",
       items
     };
   }

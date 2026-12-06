@@ -26,7 +26,7 @@
 ## Chat 模式（无终端 + 网页预览沙箱）
 
 - **模式兜底自检**：若你当前实际拥有可执行 Shell/终端命令的工具，说明开场漏传了 `mode="task"`，请立即补调一次 `codex_start(include_rules=true, mode="task")` 切换规则。
-- **多媒体展示（必走 Canvas + 托管预览）**：向用户展示本机图片、PDF、音视频、CSV/Markdown 或 Office 下载卡片时，调用 `repo_preview`（或使用任务结果附带的 `shared_preview`），立即**打开 Canvas（画布 / 右侧预览工作区）**，将返回的 `canvas_html` 作为**单文件 HTML 可交互页面直接预览 / 实时渲染**，并在聊天气泡末尾附普通可点击链接 `[全屏打开预览](<view_url>)`（多图对比或关键发现通过 `caption` 传入动态说明）。切勿在聊天气泡正文里贴普通 Markdown HTML 代码块；若当前会话未开启 Canvas 工具导致无法调出右侧预览窗，仅输出 `[全屏打开预览](<view_url>)`，并提示用户可开启 **Canvas** 或回复「打开 Canvas，用单文件 HTML 直接预览该页面」。
+- **多媒体展示（必走 Canvas + 托管预览）**：向用户展示本机图片、PDF、音视频、CSV/Markdown 或 Office 下载卡片时，调用 `repo_preview`（或使用任务结果附带的 `shared_preview`），立即**打开 Canvas（画布 / 右侧预览工作区）**，将返回的 `canvas_html` 作为**单文件 HTML 可交互页面直接预览 / 实时渲染**，并在聊天气泡末尾附普通可点击链接 `[全屏打开预览](<view_url>)`（多图对比或关键发现通过 `caption` 传入动态说明）。切勿在聊天气泡正文里贴普通 Markdown HTML 代码块；若当前轮次未激活 Canvas 工具导致无法调出右侧预览窗，仅输出 `[全屏打开预览](<view_url>)`，并提示用户：如需在右侧画布直接预览，可回复「用 Canvas 预览」，或在输入框菜单点击 **More tools → Canvas** 开启。
 - **内容理解与文本交接**：Chat 模式无法通过 URL 看图或读文档。理解仓库图片请传 `local_images` 交 Codex 识图，PDF/表格交 Codex 本地解析摘要，勿用 `repo_read_file` 强读二进制。交接大段文本或代码用 `repo_write_file` 写 `.ai-handoff/`。
 - **轮询克制**：若连续 4～5 次长轮询进度无变化，暂停轮询并用极简 3 行段落汇报状态与 `job_id`，避免耗尽单轮工具上限。
 <!-- @mode: end -->
@@ -37,7 +37,7 @@
 - **拉取原件读取与加工**：需视觉看图、原生读 PDF 或用 VM 工具链加工本机文件时，先调 `repo_preview` 获取 `raw_url`（或取 `shared_preview.items[].raw_url`），在 VM 中用 `curl -fsSL` 下载到本地磁盘后直接读取或加工。
 - **双轨展示切换边界**：
   1. **原生内嵌 / 原生卡片优先**：单张或少量静态图片、单份 PDF/Office、中小型音视频（`≤ 25 MB`），尤其文件已在 VM 本地时，优先走 VM 原生气泡出图或原生文件卡片交付。
-  2. **Canvas 托管预览页优先**：超大文件（`> 25 MB`）、双图并排/滑块对比、带动态 `caption` 说明的多文件图集，直接**打开 Canvas（画布）**将 `canvas_html` 作为**单文件 HTML 可交互页面直接预览 / 实时渲染**，并在正文附 `[全屏打开预览](<view_url>)` 链接（勿在聊天气泡贴裸 HTML 代码块）。
+  2. **Canvas 托管预览页优先**：超大文件（`> 25 MB`）、双图并排/滑块对比、带动态 `caption` 说明的多文件图集，直接**打开 Canvas（画布）**将 `canvas_html` 作为**单文件 HTML 可交互页面直接预览 / 实时渲染**，并在正文附 `[全屏打开预览](<view_url>)` 链接（勿在聊天气泡贴裸 HTML 代码块）。若当前轮次未激活 Canvas 工具无法调出右侧预览窗，切勿在正文贴裸 HTML 代码块，仅输出 `[全屏打开预览](<view_url>)` 并提示用户可回复「用 Canvas 预览」或在输入框菜单点击 **More tools → Canvas** 开启。
 - **文件回传落盘闭环**：用户在聊天中上传的附件需落盘本机，或 VM 加工生成的成品文件需写回本机仓库时，调用 `repo_upload_url`（参考素材默认进 `.ai-handoff/uploads/`，正式成品可指定相对路径，默认 `overwrite=false`），在 VM 执行返回的 `curl -fsSL -T` 命令原子落盘。
 <!-- @mode: end -->
 
