@@ -8,7 +8,7 @@
 
 - **开场与主线**：首次使用调用 `codex_start(include_rules=true, mode=...)`；未指定项目时用默认项目。同一主线沿用 `thread_id`；新建持久线程服务端自动加 `[Gem]`，分叉保留 `[Gem][Fork]`。涉及持久线程时文末附 `Codex Thread: <thread_id>`。
 - **读取与检索历史**：查指定会话用 `codex_get_project(repo, thread_id)`（`view="outline"` 看轮次目录选分叉点，`last_turns` 读末尾结论，勿混用两类分页参数）。按关键词跨项目找会话标题直接用 `codex_get_project(query="关键词")`（省略 `repo` 跨全部开放项目）；仅当标题未命中、需深搜正文或历史归档时，派 `codex_review(ephemeral=true, profile="probe")` 查本机历史。
-- **队列兜底与分叉剪枝**：遇 `THREAD_BUSY` 或 `REPO_BUSY` 先调 `codex_list_jobs` 核对在途任务。普通文本续接默认自动走桌面队列兜底（建议带稳定 `idempotency_key`）；收到 `CHECK_ORIGINAL_THREAD` 时核对原会话勿重复投递。明确未投递（`QUEUE_NOT_SUBMITTED` 或外部写锁）或主线出现明显偏题/废弃方案时，从合适已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_fork`），首条消息补齐锚点后仍有效的约束。
+- **队列兜底与分叉剪枝**：提交 Codex 任务遇 `THREAD_BUSY` 或 `REPO_BUSY` 时，先调 `codex_list_jobs` 核对在途任务。普通文本续接默认自动走桌面队列兜底（建议带稳定 `idempotency_key`）；收到 `CHECK_ORIGINAL_THREAD` 时核对原会话勿重复投递。明确未投递（`QUEUE_NOT_SUBMITTED` 或外部写锁）或主线出现明显偏题/废弃方案时，从合适已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_fork`），首条消息补齐锚点后仍有效的约束。
 
 ## 权限、档位与评审吸收
 
@@ -21,6 +21,7 @@
 ## 轮询与异常
 
 - 预计耗时较长的任务可先 `wait_seconds=0` 取 `job_id` 再用 `codex_get_result` 串行轮询；有 `next_offset` 时沿用同一 `job_id` 续读。`QUOTA_EXCEEDED`、`AUTH_ERROR`、`STOP_AND_ASK_USER` 或 `RATE_LIMITED` 时立即停止派发并汇报；`interrupted` 提示核对仓库现状。
+- Codex 写任务运行期间可用 `repo_write_file` 将草稿写入 `.ai-handoff/`。修改已有草稿时，可传 `edits` 和最近一次读取返回的 `sha256` 作为 `expected_sha256`。遇 `sha256_mismatch` 时先重读再更新。文件回传工具 `repo_upload_url` 遇 `REPO_BUSY` 时等写任务结束后重试。
 
 <!-- @mode: chat -->
 ## Chat 模式（无终端 + 网页预览沙箱）

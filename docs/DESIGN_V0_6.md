@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS upload_tickets (
 ### 2. HTTP 数据面三路由（挂载于 `express.json` 之前）
 
 1. **`GET /v/:id` — 服务端托管万能预览页**
-   - 实时校验 `exposedDirectory(row.root) && !isProjectlessDirectory(row.root)` 与每项文件的 `checkedFile` / `permitted` / 常规文件（`nlink === 1`）状态。
+   - 实时校验 `exposedDirectory(row.root) && !isProjectlessDirectory(row.root)` 与每项文件的 `checkedFile` / `permitted` / 常规文件状态。普通文件硬链接可预览。
    - **缺失优雅降级**：若某文件已被移动或删除，不返回 404 白屏，而是将该项标记 `exists: false`，保留原相对路径与 AI 传入的 `caption` 说明文字，在前端渲染友好占位卡片。
    - 安全响应头：
      - `Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; frame-ancestors *`

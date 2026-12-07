@@ -8,7 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { attachments, listFiles, readFile, resolveLocalImages } from "../dist/file-ops.js";
+import { attachments, listFiles, readFile, resolveLocalImages, writeFile } from "../dist/file-ops.js";
+import { reply } from "../dist/tool-response.js";
 
 const png = Buffer.from("89504e470d0a1a0a","hex");
 const threadId = randomUUID();
@@ -200,7 +201,7 @@ test("workflow rules merge optional user rules and hot reload file changes",asyn
   assert.equal(rules(),untitledPrefix+"Restored");
 });
 
-test("binary detection, UTF-16 and hardlink errors preserve byte metadata",t => {
+test("text reads preserve byte metadata for UTF-16 and regular-file hard links",t => {
   const root=fs.realpathSync.native(fixture(t).home);
   const put=(name,body)=>fs.writeFileSync(path.join(root,name),body);
   const body=Buffer.from("one\r\n二\r\n","utf16le");
@@ -220,9 +221,11 @@ test("binary detection, UTF-16 and hardlink errors preserve byte metadata",t => 
   for(const file of ["odd.txt","report","looks-like-text.PDF"]) {
     assert.throws(()=>readFile(root,{relative_path:file}),{message:"binary_file"});
   }
-  put("hard.txt","secret");
+  put("hard.txt","linked text");
   fs.linkSync(path.join(root,"hard.txt"),path.join(root,"alias.txt"));
-  assert.throws(()=>readFile(root,{relative_path:"alias.txt"}),{message:"hardlink_not_allowed"});
+  const alias=readFile(root,{relative_path:"alias.txt"});
+  assert.equal(alias.content,"L1: linked text");
+  assert.equal(alias.sha256,readFile(root,{relative_path:"hard.txt"}).sha256);
   if(process.platform!=="win32"){
     execFileSync("mkfifo",[path.join(root,"pipe")]);
     assert.throws(()=>readFile(root,{relative_path:"pipe"}),{message:"not_regular_file"});
@@ -237,15 +240,30 @@ test("directory listing skips sensitive names, links and special files with boun
   const {home}=fixture(t);
   const root=path.join(fs.realpathSync.native(home),"repo");
   fs.mkdirSync(root);
-  for(const dir of ["src","src/deep",".git","node_modules",".codex"])fs.mkdirSync(path.join(root,dir));
-  for(const file of ["src/a.TS","src/deep/b.ts",".git/config","node_modules/hidden",".codex/auth.json",".Env","private.p12","hard"]){
+  for(const dir of ["src","src/deep","Samples~",".git","node_modules",".codex"])fs.mkdirSync(path.join(root,dir));
+  for(const file of ["src/a.TS","src/deep/b.ts","Samples~/readme~.txt",".git/config","node_modules/hidden",".codex/auth.json",".Env","private.p12","hard"]){
     fs.writeFileSync(path.join(root,file),"abc");
   }
   fs.linkSync(path.join(root,"hard"),path.join(root,"also-hard"));
   fs.symlinkSync(home,path.join(root,"outside"),"junction");
   fs.symlinkSync(path.join(root,"src"),path.join(root,"inside"),"junction");
+  fs.symlinkSync(path.join(root,".codex"),path.join(root,"sensitive-alias~"),"junction");
   const full=listFiles(root,{});
-  assert.deepEqual(full.entries.map(e=>e.path).sort(),[".codex","src","src/a.TS","src/deep","src/deep/b.ts"]);
+  assert.deepEqual(full.entries.map(e=>e.path).sort(),
+    [".codex","Samples~","Samples~/readme~.txt","also-hard","hard","src","src/a.TS","src/deep","src/deep/b.ts"]);
+  const depths=full.entries.map(e=>e.path.split("/").length);
+  assert.deepEqual(depths,[1,1,1,1,1,2,2,2,3]);
+  assert.deepEqual(listFiles(root,{limit:5}),{entries:full.entries.slice(0,5),truncated:true});
+  assert.deepEqual(listFiles(root,{max_depth:1}),{entries:full.entries.slice(0,5),truncated:false});
+  assert.equal(listFiles(root,{filter:".ts",limit:1}).entries[0].path,"src/a.TS");
+  assert.equal(readFile(root,{relative_path:"Samples~/readme~.txt"}).content,"L1: abc");
+  assert.throws(()=>readFile(root,{relative_path:"sensitive-alias~/auth.json"}),{message:"blocked_sensitive_path"});
+  if(process.platform==="win32" && fs.existsSync(path.join(root,"CODEX~1","auth.json"))){
+    assert.throws(()=>readFile(root,{relative_path:"CODEX~1/auth.json"}),{message:"blocked_sensitive_path"});
+  }
+  for(const relative_path of ["Samples~/COM1.txt","Samples~/bad?.txt"]){
+    assert.throws(()=>readFile(root,{relative_path}),{message:"invalid_path"});
+  }
   assert.deepEqual(listFiles(root,{subdir:"src",max_depth:1,filter:".ts"}).entries,
     [{path:"src/a.TS",type:"file",size_bytes:3}]);
   for(const subdir of [".git","node_modules","..","outside","inside"])assert.throws(()=>listFiles(root,{subdir}));
@@ -284,11 +302,123 @@ test("local images require supported signatures, regular files and contained rel
   fs.writeFileSync(path.join(root,"large.png"),png);
   fs.truncateSync(path.join(root,"large.png"),10*1024*1024+1);
   fs.linkSync(path.join(root,"a.PNG"),path.join(root,"link.png"));
+  assert.equal(resolveLocalImages(root,["link.png"])[0].size,png.length);
   for(const [name,message] of [
     ["../outside.png","invalid_path"],[path.join(root,"b.jpg"),"invalid_path"],
     ["external/outside.png","invalid_path"],[".git/sensitive.png","blocked_sensitive_path"],
-    ["large.png","file_too_large"],["bad.jpg","invalid_image"],["link.png","hardlink_not_allowed"]
+    ["large.png","file_too_large"],["bad.jpg","invalid_image"]
   ])assert.throws(()=>resolveLocalImages(root,[name]),{message});
+});
+
+test("read pages distinguish range boundaries, content truncation and search hit limits",t=>{
+  const root=fs.realpathSync.native(fixture(t).home);
+  const relative_path="lines.txt";
+  fs.writeFileSync(path.join(root,relative_path),["alpha","beta","gamma","delta"].join("\n"));
+  const read=options=>readFile(root,{relative_path,with_line_numbers:false,...options});
+  const page=({content,returned_range,truncated,has_more,next_start_line})=>
+    ({content,returned_range,truncated,has_more,next_start_line});
+  assert.deepEqual(page(read({end_line:2})),{
+    content:"alpha\nbeta",returned_range:[1,2],truncated:false,has_more:true,next_start_line:3
+  });
+  assert.deepEqual(page(read({max_chars:8})),{
+    content:"alpha",returned_range:[1,1],truncated:true,has_more:true,next_start_line:2
+  });
+  assert.deepEqual(page(read({start_line:2,max_chars:3})),{
+    content:"bet",returned_range:[2,2],truncated:true,has_more:true,next_start_line:3
+  });
+  assert.deepEqual(page(read({start_line:3})),{
+    content:"gamma\ndelta",returned_range:[3,4],truncated:false,has_more:false,next_start_line:null
+  });
+  assert.deepEqual(page(read({start_line:5})),{
+    content:"",returned_range:null,truncated:false,has_more:false,next_start_line:null
+  });
+  const search=query=>({search_query:query,context_lines:0});
+  assert.deepEqual(page(read(search("beta"))),{
+    content:"beta",returned_range:[2,2],truncated:false,has_more:false,next_start_line:null
+  });
+  assert.deepEqual(page(read(search("missing"))),{
+    content:"",returned_range:null,truncated:false,has_more:false,next_start_line:null
+  });
+  fs.writeFileSync(path.join(root,relative_path),Array(11).fill("hit").join("\n")+"\ncontext");
+  const first=read({search_query:"hit",context_lines:1});
+  assert.equal(first.match_count,10);
+  assert.deepEqual(first.returned_range,[1,11]);
+  assert.equal(first.truncated,true);
+  assert.equal(first.has_more,true);
+  assert.equal(first.next_start_line,11);
+  const second=read({...search("hit"),start_line:first.next_start_line});
+  assert.equal(second.match_count,1);
+  assert.deepEqual(page(second),{
+    content:"hit",returned_range:[11,11],truncated:false,has_more:false,next_start_line:null
+  });
+  const clipped=read({...search("hit"),max_chars:5});
+  assert.equal(clipped.next_start_line,2);
+  assert.equal(clipped.has_more,true);
+  fs.writeFileSync(path.join(root,relative_path),Array(300).fill("line").concat("last").join("\n"));
+  const normal=read({});
+  assert.deepEqual(normal.returned_range,[1,300]);
+  assert.equal(normal.truncated,false);
+  assert.equal(normal.next_start_line,301);
+  assert.equal(attachments(root,"[[ATTACH_FILE: lines.txt:1-2]]")[0].content,"L1: line\nL2: line");
+  fs.writeFileSync(path.join(root,relative_path),"a".repeat(17990)+"\nlonger second line");
+  assert.deepEqual(attachments(root,"[[ATTACH_FILE: lines.txt:1-2]]"),[{path:relative_path,skipped_reason:"budget_exceeded"}]);
+});
+
+test("response fallback preserves file pagination and remains bounded",()=>{
+  const pagination={next_start_line:14,returned_range:[10,13],has_more:true};
+  const response=reply({...pagination,content:"\t".repeat(40000),final_response:"\u0001".repeat(40000),
+    shared_preview:{large:"x".repeat(126*1024)}});
+  assert.ok(Buffer.byteLength(JSON.stringify(response))<=126*1024);
+  assert.deepEqual(JSON.parse(response.content[0].text),{...pagination,truncated:true,error:"response_budget_exceeded"});
+});
+
+test("handoff writes validate paths, versions and all edits before replacing a file",t=>{
+  const root=fs.realpathSync.native(fixture(t).home);
+  const filename="Documentation~/draft~.txt", written_path=".ai-handoff/"+filename;
+  const source="\uFEFF头\r\nalpha\r\nrepeat repeat\r\naaaa";
+  const digest=text=>createHash("sha256").update(text).digest("hex");
+  const file=path.join(root,written_path);
+  const edit=(old_text,new_text)=>({old_text,new_text});
+  for(const name of [".ENV","nested/.env.local","secret.key","myPassword.txt","nested/.codex/Auth.json","nested/.git/file"]){
+    assert.throws(()=>writeFile(root,name,{content:"test"}),{message:"blocked_sensitive_path"});
+  }
+  assert.throws(()=>writeFile(root,filename,{content:"x",expected_sha256:digest("")}),{message:"not_found"});
+  assert.throws(()=>writeFile(root,filename,{edits:[edit("x","y")]}),{message:"not_found"});
+  assert.equal(fs.existsSync(path.join(root,".ai-handoff")),false);
+  assert.deepEqual(writeFile(root,filename,{content:source,overwrite:false}),{
+    written_path,size_bytes:Buffer.byteLength(source),sha256:digest(source)
+  });
+  for(const [input,message] of [
+    [{content:"x",overwrite:false},"already_exists"],
+    [{content:"x",expected_sha256:"bad"},"invalid_sha256"],
+    [{content:"x",expected_sha256:digest("old version")},"sha256_mismatch"],
+    [{edits:[edit("alpha","updated")],expected_sha256:digest("old version")},"sha256_mismatch"],
+    [{edits:[edit("alpha","updated"),edit("absent","x")]},"patch_not_found"],
+    [{edits:[edit("repeat","x")]},"patch_ambiguous"],
+    [{edits:[edit("aaa","x")]},"patch_ambiguous"],
+    [{edits:[edit("alpha","界".repeat(350000))]},"file_too_large"],
+    [{content:"x",edits:[edit("alpha","updated")]},"invalid_write_input"],
+    [{edits:[edit("alpha","updated")],overwrite:false},"invalid_write_input"],
+    [{edits:[edit("","updated")]},"invalid_write_input"],
+    [{edits:[]},"invalid_write_input"],
+    [{},"invalid_write_input"]
+  ]){
+    assert.throws(()=>writeFile(root,filename,input),{message});
+    assert.equal(fs.readFileSync(file,"utf8"),source);
+  }
+  const updated=source.replace("alpha",()=>"$& exact");
+  assert.deepEqual(writeFile(root,filename,{
+    edits:[edit("alpha","intermediate"),edit("intermediate","$& exact")],expected_sha256:digest(source).toUpperCase()
+  }),{written_path,size_bytes:Buffer.byteLength(updated),sha256:digest(updated)});
+  assert.equal(fs.readFileSync(file,"utf8"),updated);
+  const originalLink=path.join(root,"linked.txt");
+  fs.linkSync(file,originalLink);
+  assert.equal(writeFile(root,filename,{content:"new",expected_sha256:digest(updated)}).sha256,digest("new"));
+  assert.equal(fs.readFileSync(file,"utf8"),"new");
+  assert.equal(fs.readFileSync(originalLink,"utf8"),updated);
+  fs.writeFileSync(file,Buffer.from([0xff]));
+  assert.throws(()=>writeFile(root,filename,{edits:[edit("x","y")]}),{message:"invalid_utf8"});
+  assert.deepEqual(fs.readdirSync(path.dirname(file)),["draft~.txt"]);
 });
 
 test("images resolve in the resumed root, participate in both dedupe checks, and keep progress separate",async t => {
@@ -633,6 +763,79 @@ test("MCP describes every parameter and caps submit and result waits independent
   assert.equal(JSON.parse(allowed.result.content[0].text).final_response,"ok");
   const rejected=await call("codex_get_result",{job_id,wait_seconds:51});
   assert.ok(rejected.result?.isError || rejected.error);
+});
+
+test("MCP pages heavily escaped file text before the response fallback",async t=>{
+  const f=runtimeFixture(t);
+  const rpc=await mcpFixture(f,async()=>({thread_id:threadId,final_response:"ok",truncated:false}));
+  const line="\t\"\\\u001f".repeat(1800);
+  const lines=Array.from({length:5},(_,i)=>i+line);
+  const relative_path="escapes.txt";
+  const file=path.join(f.target,relative_path);
+  fs.writeFileSync(file,lines.join("\n"));
+  const read=async args=>{
+    const response=await rpc("tools/call",{name:"repo_read_file",arguments:{
+      repo:"Target",relative_path,max_chars:40000,with_line_numbers:false,...args
+    }});
+    assert.ok(Buffer.byteLength(JSON.stringify(response))<=126*1024);
+    assert.equal(response.result.isError,undefined);
+    const page=JSON.parse(response.result.content[0].text);
+    assert.equal(page.error,undefined);
+    return page;
+  };
+  const first=await read({});
+  assert.equal(first.truncated,true);
+  assert.equal(first.has_more,true);
+  assert.deepEqual(first.returned_range,[1,3]);
+  assert.equal(first.next_start_line,4);
+  const second=await read({start_line:first.next_start_line});
+  assert.equal(second.truncated,false);
+  assert.equal(second.has_more,false);
+  assert.equal(second.next_start_line,null);
+  assert.equal(first.content+"\n"+second.content,lines.join("\n"));
+  fs.writeFileSync(file,"start\n"+line.repeat(5)+"\nlast");
+  const beforeLongLine=await read({});
+  assert.equal(beforeLongLine.content,"start");
+  assert.equal(beforeLongLine.next_start_line,2);
+  const partial=await read({start_line:beforeLongLine.next_start_line});
+  assert.equal(partial.truncated,true);
+  assert.equal(partial.has_more,true);
+  assert.deepEqual(partial.returned_range,[2,2]);
+  assert.equal(partial.next_start_line,3);
+  assert.ok(partial.content.length>0 && partial.content.length<line.length*5);
+  assert.ok(line.repeat(5).startsWith(partial.content));
+  assert.equal((await read({start_line:partial.next_start_line})).content,"last");
+});
+
+test("MCP handoff writes serialize on a busy project while upload remains locked",async t=>{
+  const f=runtimeFixture(t);
+  const hold=Promise.withResolvers(), entered=Promise.withResolvers();
+  const rpc=await mcpFixture(f,async(_input,signal)=>{
+    entered.resolve();
+    await Promise.race([hold.promise,new Promise(resolve=>signal.addEventListener("abort",resolve,{once:true}))]);
+    return {thread_id:threadId,final_response:"ok",truncated:false};
+  });
+  const call=async(name,args)=>{
+    const {result}=await rpc("tools/call",{name,arguments:{repo:"Target",...args}});
+    return JSON.parse(result.content[0].text);
+  };
+  const job=await call("codex_execute",{prompt:"hold write lock",wait_seconds:0});
+  assert.equal(job.status,"running");
+  await entered.promise;
+  try{
+    const filename="draft.md";
+    const saved=await call("repo_write_file",{filename,content:"draft",overwrite:false});
+    assert.equal(saved.written_path,".ai-handoff/draft.md");
+    const results=await Promise.all(["left","right"].map((new_text,i)=>call("repo_write_file",{
+      repo:i?"alias":"Target",filename,expected_sha256:saved.sha256,edits:[{old_text:"draft",new_text}]
+    })));
+    assert.equal(results.filter(r=>r.written_path===saved.written_path).length,1);
+    assert.deepEqual(results.find(r=>r.error),{error:"sha256_mismatch"});
+    const disk=fs.readFileSync(path.join(f.target,saved.written_path),"utf8");
+    assert.equal(createHash("sha256").update(disk).digest("hex"),results.find(r=>r.written_path).sha256);
+    assert.deepEqual(await call("repo_upload_url",{target_path:"out.txt"}),{error:"REPO_BUSY"});
+  }finally{hold.resolve();}
+  assert.equal((await call("codex_get_result",{job_id:job.job_id,wait_seconds:5})).status,"completed");
 });
 
 test("bridge restart preserves codex scope and rolls back preflight failure, then drains, deduplicates and launches",async t=>{

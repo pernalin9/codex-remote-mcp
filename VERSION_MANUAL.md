@@ -11,6 +11,9 @@
 
 ## 增量版本记录
 
+### v0.6.1
+- **升级动作**：`git pull` → `npm run build` → `npm run ctl -- restart` → 在 Gemini 的 **Tool Schemas** 点击 **Sync schema**，再调用 `codex_start(include_rules=true, mode=...)` 加载协作规则。
+
 ### v0.6.0
 - **升级动作**：`git pull` → `npm install` → `npm run build` → `npm run ctl -- restart` → 在 Gemini Developer Mode 的 **Tool Schemas** 点击 **Sync schema**，再调用 `codex_start(include_rules=true, mode=...)` 加载三态协作规则。
 - **可选配置**：本机 Antigravity 等本地编程 Agent 可直接挂 `node dist/cli-mcp-local.js` 走私有管道免 OAuth 直连（仅暴露 10 个核心 Codex 工具）；需要清理历史预览短链清单时运行 `npm run ctl -- clear-views`。

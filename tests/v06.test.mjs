@@ -127,7 +127,8 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
   ]);
   const root = await resolveProjectPath("pic");
   const imgBytes = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("0123456789abcdef")]);
-  fs.writeFileSync(path.join(root, "chart.png"), imgBytes);
+  fs.writeFileSync(path.join(root, "source.png"), imgBytes);
+  fs.linkSync(path.join(root, "source.png"), path.join(root, "chart.png"));
   fs.writeFileSync(path.join(root, "notes.txt"), "hello world 0123456789");
   fs.writeFileSync(path.join(root, ".env"), "SECRET=1");
 

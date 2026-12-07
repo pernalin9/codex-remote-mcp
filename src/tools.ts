@@ -4,6 +4,7 @@ import {z} from "zod";
 import {BridgePreflightError,Jobs} from "./jobs.js";
 import {fileError,listFiles,readFile,writeFile} from "./file-ops.js";
 import {resolveProjectPath} from "./projects.js";
+import {reply} from "./tool-response.js";
 import type {StartTool,ProjectTool} from "./start.js";
 import type { MediaItemInput } from "./media.js";
 export interface MediaOps {
@@ -16,13 +17,6 @@ const wait=(max:number)=>z.number().int().min(0).max(max).default(20)
 const repoName=str.describe("接受已配置项目的全称或别名，忽略大小写。");
 const threadId=z.string().uuid().describe("已有 Codex 线程的 thread_id。");
 const offset=z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional();
-function reply(value:unknown){
-  const text=JSON.stringify(value);
-  const result={content:[{type:"text" as const,text}]};
-  if(Buffer.byteLength(JSON.stringify(result))<=126*1024)return result;
-  const r=value as Record<string,unknown>;
-  return {content:[{type:"text" as const,text:JSON.stringify({job_id:r.job_id,thread_id:r.thread_id,status:r.status,path:r.path,next_offset:r.next_offset,shared_preview:r.shared_preview,truncated:true,error:"response_budget_exceeded",content:typeof r.content==="string"?r.content.slice(0,8192):undefined,final_response:typeof r.final_response==="string"?r.final_response.slice(0,8192):undefined})}]};
-}
 function safe<T>(fn:()=>T|Promise<T>){
   return Promise.resolve().then(fn).then(reply).catch(e=>({isError:true,content:[{type:"text" as const,text:JSON.stringify({
     error:e instanceof Error && /^[A-Z_]+$/.test(e.message)?e.message:fileError(e),
@@ -103,7 +97,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
   }));
   if(localOnly)return;
   server.registerTool("repo_list_files",{
-    description:"按相对路径浏览项目目录，排除敏感项、链接和非普通文件。",
+    description:"按相对路径逐层浏览项目目录，支持普通文件硬链接，排除符号链接、敏感项和非普通文件。",
     inputSchema:{
       repo:repoName,
       subdir:str.optional().describe("相对仓库根的子目录，省略时从仓库根开始。"),
@@ -112,7 +106,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       filter:str.optional().describe("匹配仓库相对路径的大小写不敏感子串，例如 .ts。")
     },annotations:annotations("浏览项目目录",true)
   },a=>safe(async()=>listFiles(await resolveProjectPath(a.repo),a)));
-  server.registerTool("repo_read_file",{description:"在指定项目按行或关键词读取文本。",inputSchema:{
+  server.registerTool("repo_read_file",{description:"在指定项目按行或关键词读取文本。has_more 表示可续读，将 next_start_line 传给下一次调用。truncated 表示达到内容预算或搜索命中上限。",inputSchema:{
     repo:repoName,
     relative_path:str.describe("相对仓库根的文本文件路径。"),
     start_line:z.number().int().positive().optional().describe("起始行，从 1 开始，默认 1。搜索也从此行开始。"),
@@ -122,13 +116,16 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
     with_line_numbers:z.boolean().optional().describe("默认在返回文本中附行号。传 false 省略行号。"),
     max_chars:z.number().int().min(1).max(40000).optional().describe("返回文本的字符上限，默认 20000，最多 40000。")
   },annotations:annotations("读取文件",true)},a=>safe(async()=>readFile(await resolveProjectPath(a.repo),a)));
-  server.registerTool("repo_write_file",{description:"原子写入项目 .ai-handoff 内的 UTF-8 文件。",inputSchema:{
+  server.registerTool("repo_write_file",{description:"在项目 .ai-handoff 内原子保存或局部更新 UTF-8 文件。可在 Codex 写任务运行期间交接草稿。",inputSchema:{
     repo:repoName,
     filename:str.describe("相对仓库 .ai-handoff/ 的文件路径，可含子目录。"),
-    content:z.string().max(1048576).describe("要保存的文本，使用 UTF-8，最多 1 MiB。"),
-    overwrite:z.boolean().default(true).describe("默认允许覆盖。传 false 时已有目标会报错。")
+    content:z.string().max(1048576).optional().describe("要保存的完整 UTF-8 文本，最多 1 MiB。与 edits 二选一。"),
+    edits:z.array(z.object({old_text:z.string(),new_text:z.string()})).optional()
+      .describe("对已有 UTF-8 文件按顺序替换。至少一项，每项 old_text 非空且必须唯一匹配。与 content 二选一。"),
+    expected_sha256:z.string().optional().describe("已有文件的 64 位十六进制 SHA-256，例如 repo_read_file 返回的 sha256。版本不符时返回 sha256_mismatch。"),
+    overwrite:z.boolean().default(true).describe("默认允许覆盖。传 false 时只能用 content 新建文件。")
   },annotations:annotations("写入交接文件",true,true,false)},a=>safe(async()=>{
-    access();jobs.assertMutable();const dir=await resolveProjectPath(a.repo);jobs.assertMutable();jobs.assertFree(dir);return writeFile(dir,a.filename,a.content,a.overwrite);
+    access();jobs.assertMutable();const dir=await resolveProjectPath(a.repo);jobs.assertMutable();return writeFile(dir,a.filename,a);
   }));
   if(media){
     server.registerTool("repo_preview",{
