@@ -44,7 +44,13 @@ function migrate(db:DatabaseSync){
     db.exec("COMMIT");
   }catch(error){db.exec("ROLLBACK");throw error;}
 }
+export const defaultWaitSeconds=30;
 export class Jobs {
+  private sentNotes=new Map<string,string>();
+  private finish(id:string){
+    this.live.delete(id);
+    this.sentNotes.delete(id);
+  }
   private live=new Map<string,{controller:AbortController;done:Promise<void>}>();
   private mutations=new Set<{controller:AbortController;done:Promise<unknown>}>();
   private restarting=false;
@@ -64,18 +70,35 @@ export class Jobs {
       const id=String(row.id),d=JSON.parse(String(row.result)).queue_delivery as Delivery|undefined;
       if(d && this.run.queue){
         const controller=new AbortController();
-        const done=this.finishQueue(id,d,controller.signal).finally(()=>this.live.delete(id));
+        const done=this.finishQueue(id,d,controller.signal).finally(()=>this.finish(id));
         this.live.set(id,{controller,done});
       }else this.db.prepare("UPDATE jobs SET status='interrupted',ended=?,result=? WHERE id=?").run(Date.now(),JSON.stringify({error:partial}),id);
     }
   }
   private row(id:string){const row=this.db.prepare("SELECT * FROM jobs WHERE id=?").get(id) as Row|undefined;if(!row)throw Error("UNKNOWN_JOB");return row;}
-  async get(id:string,wait=0,offset=0){
+  get(id:string,wait=0,offset=0){
+    return this.readResult(id,wait,offset,true);
+  }
+  private async readResult(id:string,wait:number,offset=0,poll=false){
     const task=this.live.get(id);
     if(task && wait>0){const timer=new AbortController();try{await Promise.race([task.done,delay(wait*1000,undefined,{signal:timer.signal})]);}finally{timer.abort();}}
     const r=this.row(id);
     const metadata=this.db.prepare("SELECT repo,profile,thread_action,model_used FROM job_metadata WHERE id=?").get(id);
     const result=JSON.parse(r.result);
+    if(r.status==="running"){
+      const note=result.latest_note;
+      if(note && this.live.has(id)){
+        if(poll && this.sentNotes.get(id)===note)delete result.latest_note;
+        else this.sentNotes.set(id,note);
+      }
+      if(poll)return {
+        job_id:id,status:r.status,phase:result.phase??"starting",elapsed_ms:Date.now()-r.started,
+        last_activity_at:result.last_activity_at??r.started,
+        ...(result.steps_completed!==undefined?{steps_completed:result.steps_completed}:{}),
+        ...(r.thread && metadata?.thread_action!=="new_ephemeral"?{thread_id:r.thread}:{}),
+        ...(result.latest_note?{latest_note:result.latest_note}:{})
+      };
+    }
     if(result.queue_delivery){result.client_message_id=result.queue_delivery.client_id;delete result.queue_delivery;}
     if (typeof result.final_response==="string") {
       const full=result.final_response;
@@ -194,7 +217,7 @@ export class Jobs {
         if(old.mode!==mode || (key && !compatible.some(({fp,flags})=>old.signature===signature([fp,...signatureFields,...flags])))){
           throw Error("IDEMPOTENCY_CONFLICT");
         }
-        return this.get(old.id,input.wait_seconds??20);
+        return this.readResult(old.id,input.wait_seconds??defaultWaitSeconds);
       }
     }
     if(thread && this.db.prepare("SELECT id FROM jobs WHERE status='running' AND thread=?").get(thread))throw Error("THREAD_BUSY");
@@ -211,9 +234,9 @@ export class Jobs {
       this.db.exec("COMMIT");
     } catch (err) {this.db.exec("ROLLBACK");throw err;}
     const controller=new AbortController();
-    const done=this.perform(id,mode,{...input,imageIdentity,boundThreadRoot,projectless},root,controller.signal,queueEligible).finally(()=>this.live.delete(id));
+    const done=this.perform(id,mode,{...input,imageIdentity,boundThreadRoot,projectless},root,controller.signal,queueEligible).finally(()=>this.finish(id));
     this.live.set(id,{controller,done});
-    return this.get(id,input.wait_seconds??20);
+    return this.readResult(id,input.wait_seconds??defaultWaitSeconds);
   }
   private safePreview(root:string,text:string,title?:string,projectless?:boolean){
     if(projectless || isProjectlessDirectory(root) || !this.preview)return undefined;
@@ -329,7 +352,7 @@ export class Jobs {
     }
     this.db.prepare("UPDATE jobs SET status=?,ended=?,result=? WHERE id=?").run(status,Date.now(),JSON.stringify({...out,client_message_id:d.client_id,delivery:"desktop_queue"}),id);
   }
-  async cancel(id:string){this.row(id);this.live.get(id)?.controller.abort();return this.get(id,5);}
+  async cancel(id:string){this.row(id);this.live.get(id)?.controller.abort();this.sentNotes.delete(id);return this.readResult(id,5);}
   async restart(force:boolean,probe:()=>Promise<unknown>){
     this.assertAccepting();
     if(this.live.size&&!force)return {status:"busy",job_ids:[...this.live.keys()]};
@@ -397,6 +420,7 @@ export class Jobs {
   }
   async shutdown(){
     this.stopping=true;
+    this.sentNotes.clear();
     await this.bridgeRestart?.result.catch(()=>{});
     const tasks=[...this.live.values(),...this.mutations];
     for(const task of tasks)task.controller.abort();

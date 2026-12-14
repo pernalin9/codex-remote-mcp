@@ -91,8 +91,8 @@ export async function cancel(t){
   const {submit,jobs}=await setup(t);
   let job=await submit("review",{prompt:"hold",wait_seconds:0});
   const end=Date.now()+8000;
-  while(!job.turn_id && Date.now()<end){await delay(30);job=await jobs.get(job.job_id);}
-  assert.ok(job.turn_id);
+  while(!job.thread_id && Date.now()<end){await delay(30);job=await jobs.get(job.job_id);}
+  assert.ok(job.thread_id);
   assert.equal((await jobs.cancel(job.job_id)).status,"interrupted");
   assert.equal((await submit("review",{thread_id:job.thread_id})).thread_id,job.thread_id);
 }

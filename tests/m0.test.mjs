@@ -344,9 +344,9 @@ acceptance("BRIDGE_CANCEL_LIVE","cancellation interrupts and releases the thread
   try {
     let job=await tool("codex_review",{repo,profile:"probe",wait_seconds:0,title:"取消与续接验收",prompt:"请通过 shell 执行 Start-Sleep -Seconds 45，然后回答完成。"});
     const deadline=Date.now()+45000;
-    while(job.status==="running" && !job.turn_id && Date.now()<deadline)
+    while(job.status==="running" && !job.thread_id && Date.now()<deadline)
       job=await tool("codex_get_result",{job_id:job.job_id,wait_seconds:1});
-    assert.ok(job.turn_id && job.thread_id);
+    assert.ok(job.thread_id);
     const listed=await tool("codex_list_jobs",{repo});
     assert.ok(listed.some(j=>j.job_id===job.job_id && j.last_activity_at));
     let stopped=await tool("codex_cancel_task",{job_id:job.job_id});
@@ -355,7 +355,7 @@ acceptance("BRIDGE_CANCEL_LIVE","cancellation interrupts and releases the thread
     const {withAppServer}=await import("../dist/stdio.js");
     const read=()=>withAppServer(process.env.DIAG_EXE,process.cwd(),undefined,15000,async rpc=>{
       const r=await rpc.request("thread/read",{threadId:job.thread_id,includeTurns:true});
-      return r.thread.turns.find(t=>t.id===job.turn_id)?.status;
+      return r.thread.turns.find(t=>t.id===stopped.turn_id)?.status;
     });
     assert.equal(await read(),"interrupted");
     let next=await tool("codex_review",{repo,thread_id:job.thread_id,profile:"probe",prompt:"仅回复 resumed，不使用工具。",wait_seconds:10});

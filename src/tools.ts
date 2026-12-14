@@ -1,7 +1,7 @@
 import type {ThreadManagement} from "./thread-management.js";
 import type {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
 import {z} from "zod";
-import {BridgePreflightError,Jobs,RepoBusyError} from "./jobs.js";
+import {BridgePreflightError,Jobs,RepoBusyError,defaultWaitSeconds} from "./jobs.js";
 import {fileError,listFiles,readFile,writeFile} from "./file-ops.js";
 import {resolveProjectPath} from "./projects.js";
 import {reply} from "./tool-response.js";
@@ -12,8 +12,7 @@ export interface MediaOps {
   createUploadTicket(root: string, opts: { filename?: string; target_path?: string; overwrite?: boolean; max_bytes?: number }): unknown;
 }
 const str=z.string().trim().min(1).max(512);
-const wait=(max:number)=>z.number().int().min(0).max(max).default(20)
-  .describe("最多等待的秒数，默认 20，范围 0–"+max+"。传 0 立即返回当前状态。");
+const wait=z.number().int().min(0).max(50).default(defaultWaitSeconds).describe("等待秒数 0–50，默认 30，0 立即返回。");
 const repoName=str.describe("接受已配置项目的全称或别名，忽略大小写。");
 const threadId=z.string().uuid().describe("已有 Codex 线程的 thread_id。");
 const offset=z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional();
@@ -38,7 +37,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
     profile:str.optional().describe("从 codex_start 返回的 profiles 选择档位，默认 default。"),
     model_override:str.optional().describe("显式指定模型，覆盖档位的模型设置。"),
     reasoning_effort:z.enum(["low","medium","high","xhigh"]).optional().describe("覆盖档位的推理强度。"),
-    wait_seconds:wait(25),
+    wait_seconds:wait,
     allow_queue:z.boolean().optional().describe("默认对普通文本续接自动启用队列兜底（遇桌面写锁时沿用原会话设置执行）。需要严格固定本轮模型或沙箱设置、禁用队列时传 false。"),
     idempotency_key:str.optional().describe("同一次投递或执行重试沿用原键和参数。不同任务使用不同键。"),
     network_access:z.boolean().default(false).describe("默认 false。传 true 仅对此轮开启终端沙箱网络；读写权限由工具类型决定。"),
@@ -80,7 +79,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
     }).optional().describe("创建并命名子线程后执行首个任务。须指定 repo，省略顶层 thread_id 和 title。")
   },annotations:annotations("执行修改",true,true,false,true)},args=>safe(()=>{access();return jobs.submit("execute",args);}));
   const id={job_id:z.string().uuid().describe("提交任务后返回的 job_id。")};
-  server.registerTool("codex_get_result",{description:"查询阶段、最近活动和结果；传回 next_offset 续读。",inputSchema:{...id,wait_seconds:wait(50),offset:offset.describe("读取最终回复的后续页时传上一页 next_offset，默认 0。")},annotations:annotations("查询结果",true)},args=>safe(()=>jobs.get(args.job_id,args.wait_seconds,args.offset)));
+  server.registerTool("codex_get_result",{description:"查询阶段、最近活动和结果；传回 next_offset 续读。",inputSchema:{...id,wait_seconds:wait,offset:offset.describe("读取最终回复的后续页时传上一页 next_offset，默认 0。")},annotations:annotations("查询结果",true)},args=>safe(()=>jobs.get(args.job_id,args.wait_seconds,args.offset)));
   server.registerTool("codex_list_jobs",{description:"最近任务摘要，可按项目和线程过滤。",inputSchema:{repo:repoName.optional().describe("只返回此项目的任务，接受全称或别名。"),thread_id:threadId.optional().describe("只返回此线程的任务。"),limit:z.number().int().min(1).max(30).default(10).describe("最多返回的任务数，默认 10。")},annotations:annotations("最近任务",true)},args=>safe(()=>jobs.list(args.limit,args.thread_id,args.repo)));
   server.registerTool("codex_cancel_task",{description:"中止指定任务。",inputSchema:id,annotations:annotations("中止任务",true,true,false)},args=>safe(()=>{access();return jobs.cancel(args.job_id);}));
   server.registerTool("codex_restart_server",{description:"默认重启 Codex app-server 会话。scope=bridge 先隔离预检，再重启桥接主进程。scope=update 升级到最新 Release 并重启。",inputSchema:{

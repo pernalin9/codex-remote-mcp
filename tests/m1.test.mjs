@@ -13,6 +13,39 @@ const {ReviewError}=await fixture("app-server-client");
 import {RpcError} from "../dist/stdio.js";
 import {latestQueuePermissions,parseQueuePermissions,queuedTurnResult} from "../dist/desktop-queue.js";
 
+test("running polls send changed notes once and keep full submission and terminal metadata",async t=>{
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const gate=Promise.withResolvers();
+  let progress;
+  const jobs=new Jobs(db,async input=>{
+    progress=input.activity;
+    input.recordModel("model");
+    progress("turn_started","turn",{note:"first"});
+    await gate.promise;
+    return {thread_id:"thread",turn_id:"turn",model_used:"model",final_response:"done",truncated:false};
+  });
+  const first=await jobs.submit("review",{repo:"Other",thread_id:"thread",prompt:"test",wait_seconds:0});
+  const id=first.job_id;
+  assert.equal(first.latest_note,"first");
+  assert.equal(jobs.sentNotes.get(id),"first");
+  const keys=["elapsed_ms","job_id","last_activity_at","phase","status","steps_completed","thread_id"];
+  assert.deepEqual(Object.keys(await jobs.get(id)).sort(),keys);
+  progress("working","turn",{note:"second"});
+  assert.equal((await jobs.get(id)).latest_note,"second");
+  assert.deepEqual(Object.keys(await jobs.get(id)).sort(),keys);
+  progress("working","turn",{note:"first"});
+  assert.equal((await jobs.get(id)).latest_note,"first");
+  gate.resolve();
+  const done=await jobs.get(id,5);
+  assert.equal(done.status,"completed");
+  assert.equal(jobs.sentNotes.size,0);
+  for(const item of [first,done]){
+    assert.deepEqual([item.repo,item.profile,item.thread_action,item.model_used,item.mode,item.turn_id,item.thread_id],
+      ["Other","default","resume","model","review","turn","thread"]);
+  }
+});
+
 test("desktop history can temporarily report interrupted even after final text appears",()=>{
   const turn={id:"turn",status:"interrupted",completedAt:null,items:[{type:"agentMessage",text:"answer"}]};
   const delivery={thread_id:"thread",model:"model"};
@@ -43,7 +76,8 @@ test("ambiguous queue acknowledgement, service restart and duplicate submit only
     const first=await jobs.submit("review",input);
     await observing.promise;
     assert.equal((await jobs.submit("review",{...input,allow_queue:true})).job_id,first.job_id);
-    assert.equal((await jobs.get(first.job_id)).client_message_id,first.job_id);
+    assert.equal((await jobs.submit("review",input)).client_message_id,first.job_id);
+    assert.equal("client_message_id" in await jobs.get(first.job_id),false);
     await jobs.shutdown();
     const recovered=new Jobs(db,reviewer);recovered.recover();
     const result=await recovered.get(first.job_id,2);

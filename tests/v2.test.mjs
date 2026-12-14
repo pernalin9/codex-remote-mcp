@@ -489,7 +489,7 @@ test("images resolve in the resumed root, participate in both dedupe checks, and
   assert.equal(running.steps_completed,1);
   assert.equal(running.latest_note,"界".repeat(200));
   assert.equal(running.final_response,undefined);
-  assert.equal(running.repo,"Target");
+  assert.equal("repo" in running,false);
   assert.equal((await jobs.submit("execute",{...args,idempotency_key:"same"})).job_id,first.job_id);
   fs.writeFileSync(path.join(f.home,"finish"),"");
   const done=await jobs.get(first.job_id,5);
@@ -565,7 +565,7 @@ test("Guardian progress and adverse decisions are visible without exposing revie
       const result=await jobs.get(job_id);
       return result.phase==="auto_review_completed" && result;
     });
-    assert.equal(decided.auto_review_status,status);
+    assert.equal("auto_review_status" in decided,false);
     assert.ok(decided.last_activity_at>=pending.last_activity_at);
     assert.equal(decided.steps_completed,1);
     fs.writeFileSync(path.join(f.home,"finish-"+status),"");
@@ -775,7 +775,7 @@ async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater){
   return rpc;
 }
 
-test("MCP describes every parameter and caps submit and result waits independently",async t=>{
+test("MCP describes every parameter and aligns submit and result waits",async t=>{
   const f=runtimeFixture(t);
   const rpc=await mcpFixture(f,async()=>({thread_id:threadId,final_response:"ok",truncated:false}));
   const {result:{tools}}=await rpc("tools/list",{});
@@ -787,10 +787,10 @@ test("MCP describes every parameter and caps submit and result waits independent
   }
   const schema=name=>tools.find(tool=>tool.name===name).inputSchema.properties;
   assert.deepEqual(schema("codex_restart_server").scope.enum,["codex","bridge","update"]);
-  assert.equal(schema("codex_review").wait_seconds.maximum,25);
-  assert.equal(schema("codex_execute").wait_seconds.maximum,25);
-  assert.equal(schema("codex_get_result").wait_seconds.maximum,50);
-  assert.equal(schema("codex_get_result").wait_seconds.default,20);
+  for(const name of ["codex_review","codex_execute","codex_get_result"]){
+    assert.equal(schema(name).wait_seconds.maximum,50);
+    assert.equal(schema(name).wait_seconds.default,30);
+  }
   assert.equal(schema("codex_review").network_access.default,false);
   assert.equal(schema("codex_execute").network_access.default,false);
   assert.equal(schema("codex_review").allow_parallel,undefined);
@@ -802,10 +802,10 @@ test("MCP describes every parameter and caps submit and result waits independent
   const denied=await call("codex_execute",{prompt:"fixture",full_access:true});
   assert.equal(JSON.parse(denied.result.content[0].text).error,"FULL_ACCESS_NOT_ALLOWED");
   for(const name of ["codex_review","codex_execute"]){
-    const rejected=await call(name,{prompt:"fixture",wait_seconds:26});
+    const rejected=await call(name,{prompt:"fixture",wait_seconds:51});
     assert.ok(rejected.result?.isError || rejected.error);
   }
-  const started=await call("codex_review",{prompt:"fixture",wait_seconds:25});
+  const started=await call("codex_review",{prompt:"fixture",wait_seconds:50});
   const {job_id}=JSON.parse(started.result.content[0].text);
   const allowed=await call("codex_get_result",{job_id,wait_seconds:50});
   assert.equal(JSON.parse(allowed.result.content[0].text).final_response,"ok");
