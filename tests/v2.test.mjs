@@ -747,6 +747,8 @@ test("MCP describes every parameter and caps submit and result waits independent
   assert.equal(schema("codex_get_result").wait_seconds.default,20);
   assert.equal(schema("codex_review").network_access.default,false);
   assert.equal(schema("codex_execute").network_access.default,false);
+  assert.equal(schema("codex_review").allow_parallel,undefined);
+  assert.equal(schema("codex_execute").allow_parallel.default,false);
   assert.equal(schema("codex_review").full_access,undefined);
   assert.equal(schema("codex_execute").full_access.default,false);
   const call=(name,args)=>rpc("tools/call",{name,arguments:args});
@@ -833,7 +835,9 @@ test("MCP handoff writes serialize on a busy project while upload remains locked
     assert.deepEqual(results.find(r=>r.error),{error:"sha256_mismatch"});
     const disk=fs.readFileSync(path.join(f.target,saved.written_path),"utf8");
     assert.equal(createHash("sha256").update(disk).digest("hex"),results.find(r=>r.written_path).sha256);
-    assert.deepEqual(await call("repo_upload_url",{target_path:"out.txt"}),{error:"REPO_BUSY"});
+    const busy=await call("repo_upload_url",{target_path:"out.txt"});
+    assert.equal(busy.error,"REPO_BUSY");
+    assert.equal(busy.running_writers[0].job_id,job.job_id);
   }finally{hold.resolve();}
   assert.equal((await call("codex_get_result",{job_id:job.job_id,wait_seconds:5})).status,"completed");
 });
@@ -1023,6 +1027,66 @@ test("ctl manages its verified fixture and issues codes only through the private
   assert.match(await run("status"),/Bridge is stopped/);
 });
 
+test("same-repo busy summaries include parallel writers after the default writer finishes",async t=>{
+  const f=runtimeFixture(t);
+  const gates=[Promise.withResolvers(),Promise.withResolvers()];
+  const rpc=await mcpFixture(f,async input=>{
+    input.activity("working","turn",{note:"private note"});
+    await gates[input.thread_id?0:1].promise;
+    return {thread_id:input.thread_id??randomUUID(),final_response:"done",truncated:false};
+  });
+  const call=async(name,args)=>JSON.parse((await rpc("tools/call",{name,arguments:args})).result.content[0].text);
+  const execute=args=>call("codex_execute",{repo:"Target",wait_seconds:0,...args});
+  try{
+    const a=await execute({thread_id:threadId,prompt:"private prompt",title:"任务 A"});
+    const busy=await execute({prompt:"B"});
+    assert.equal(busy.error,"REPO_BUSY");
+    const elapsed_ms=busy.running_writers[0].elapsed_ms;
+    assert.ok(Number.isInteger(elapsed_ms) && elapsed_ms>=0);
+    assert.deepEqual(busy.running_writers,[{job_id:a.job_id,thread_id:threadId,title:"任务 A",phase:"working",elapsed_ms}]);
+    assert.equal((await execute({thread_id:threadId,prompt:"same",allow_parallel:true})).error,"THREAD_BUSY");
+    const b=await execute({prompt:"B\nprivate",allow_parallel:true});
+    assert.equal(b.status,"running");
+    assert.equal((await execute({prompt:"C"})).running_writers.length,2);
+    gates[0].resolve();
+    assert.equal((await call("codex_get_result",{job_id:a.job_id,wait_seconds:5})).status,"completed");
+    for(const blocked of [await execute({prompt:"C"}),await call("repo_upload_url",{repo:"Alias",target_path:"out.txt"})]){
+      assert.equal(blocked.error,"REPO_BUSY");
+      assert.deepEqual(blocked.running_writers.map(w=>[w.job_id,w.thread_id,w.title]),[[b.job_id,null,"B"]]);
+    }
+    gates[1].resolve();
+    await call("codex_get_result",{job_id:b.job_id,wait_seconds:5});
+  }finally{for(const gate of gates)gate.resolve();}
+});
+
+test("old writer index migrates and both claim and turn/start see the other writer",async t=>{
+  const f=runtimeFixture(t);
+  const {Jobs}=await f.module("jobs");
+  const {createReviewer}=await f.module("app-server-client");
+  const db=new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE jobs(id TEXT PRIMARY KEY,thread TEXT,root TEXT,mode TEXT,status TEXT,started INTEGER,ended INTEGER,idem TEXT UNIQUE,fingerprint TEXT,signature TEXT,result TEXT NOT NULL);
+    CREATE TABLE job_metadata(id TEXT PRIMARY KEY,repo TEXT,profile TEXT,thread_action TEXT,model_used TEXT);
+    CREATE UNIQUE INDEX writer ON jobs(root) WHERE status='running' AND mode='execute'`);
+  const {directoryKey}=await f.module("projects");
+  db.prepare("INSERT INTO jobs(id,root,mode,status,started,result) VALUES('old',?,'execute','running',?,'{}')").run(directoryKey(f.target),Date.now());
+  const jobs=new Jobs(db,createReviewer(process.execPath));
+  f.cleanups.push(async()=>{await jobs.shutdown();db.close();});
+  assert.equal(db.prepare("SELECT parallel FROM jobs").get().parallel,0);
+  db.exec("INSERT INTO job_metadata(id,title) VALUES('old','原任务')");
+  const failed=await jobs.submit("execute",{thread_id:threadId,prompt:"claim",wait_seconds:5});
+  assert.equal(failed.error,"REPO_BUSY");
+  assert.equal(failed.running_writers[0].job_id,"old");
+  const args={repo:"Target",prompt:"new work",allow_parallel:true,idempotency_key:"parallel-test",wait_seconds:5};
+  const result=await jobs.submit("execute",args);
+  assert.equal(result.title,"[Gem] new work",JSON.stringify(result));
+  assert.equal((await jobs.submit("execute",args)).job_id,result.job_id);
+  await assert.rejects(jobs.submit("execute",{...args,allow_parallel:false}),/IDEMPOTENCY_CONFLICT/);
+  const text=fs.readFileSync(f.log,"utf8").trim().split("\n").map(line=>JSON.parse(line)).find(r=>r.method==="turn/start").params.input[0].text;
+  assert.match(text,/^new work[\s\S]*用户已明确授权并发[\s\S]*原任务[\s\S]*避免覆盖/);
+  assert.ok(!text.includes(result.job_id));
+  assert.equal(args.prompt,"new work");
+});
+
 test("legacy job keys and filters remain compatible, and repo CLI recovers a stale lock",async t=>{
   const f=runtimeFixture(t);
   const {Jobs}=await f.module("jobs");
@@ -1033,7 +1097,7 @@ test("legacy job keys and filters remain compatible, and repo CLI recovers a sta
   const real=fs.realpathSync.native(f.target);
   const key=process.platform==="win32"?real.toLowerCase():real;
   const fingerprint=signature([key,null,"old prompt"]);
-  db.prepare("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(
+  db.prepare("INSERT INTO jobs(id,thread,root,mode,status,started,ended,idem,fingerprint,signature,result) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(
     "legacy",null,key,"execute","completed",Date.now(),Date.now(),"legacy-key",fingerprint,
     signature([fingerprint,undefined,undefined,undefined,undefined]),'{"final_response":"old result"}'
   );
@@ -1089,7 +1153,7 @@ test("startup uses project .env and a data directory lock prevents a second reco
   }
   const db=new DatabaseSync(path.join(data,"oauth.sqlite"));
   f.cleanups.push(()=>db.close());
-  db.prepare("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(
+  db.prepare("INSERT INTO jobs(id,thread,root,mode,status,started,ended,idem,fingerprint,signature,result) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(
     "still-running",null,null,"review","running",Date.now(),null,null,null,null,"{}"
   );
   const status=()=>db.prepare("SELECT status FROM jobs WHERE id='still-running'").get().status;

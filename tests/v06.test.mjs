@@ -74,6 +74,7 @@ test("mode-sliced workflow rules preserve unmarked text and slice chat/task/loca
 
   for (const mode of ["chat", "task", "local"]) {
     const { text } = readWorkflowRules(mode);
+    assert.ok(text.includes("项目正在跑任务 A，可能存在冲突风险，要并发执行吗？"));
     assert.ok(text.includes("[本回答已经与codex合作review]"), mode + " keeps review badge");
     assert.ok([...text].length <= 10000);
   }
@@ -217,6 +218,14 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
 
   const up1 = JSON.parse((await rpcCall(origin, token, "tools/call", { name: "repo_upload_url", arguments: { repo: "pic", filename: "report.pdf", max_bytes: 32 } })).content[0].text);
   const upPath = new URL(up1.upload_url).pathname;
+  const conflictTicket = JSON.parse((await rpcCall(origin, token, "tools/call", { name: "repo_upload_url", arguments: { repo: "pic", filename: "conflict.txt" } })).content[0].text);
+  db.prepare("INSERT INTO jobs(id,root,mode,status,started,result,parallel) VALUES('parallel',?,'execute','running',?,'{}',1)").run(root,Date.now());
+  const busyUpload = await fetch(origin + new URL(conflictTicket.upload_url).pathname, { method: "PUT", body: "blocked" });
+  assert.equal(busyUpload.status,409);
+  const busy = await busyUpload.json();
+  assert.equal(busy.error,"REPO_BUSY");
+  assert.equal(busy.running_writers[0].job_id,"parallel");
+  db.exec("UPDATE jobs SET status='completed' WHERE id='parallel'");
   const putRes = await fetch(origin + upPath, { method: "PUT", body: Buffer.from("%PDF-1.7-ok") });
   assert.equal(putRes.status, 200);
   const putData = await putRes.json();

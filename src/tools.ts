@@ -1,7 +1,7 @@
 import type {ThreadManagement} from "./thread-management.js";
 import type {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
 import {z} from "zod";
-import {BridgePreflightError,Jobs} from "./jobs.js";
+import {BridgePreflightError,Jobs,RepoBusyError} from "./jobs.js";
 import {fileError,listFiles,readFile,writeFile} from "./file-ops.js";
 import {resolveProjectPath} from "./projects.js";
 import {reply} from "./tool-response.js";
@@ -20,6 +20,7 @@ const offset=z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optiona
 function safe<T>(fn:()=>T|Promise<T>){
   return Promise.resolve().then(fn).then(reply).catch(e=>({isError:true,content:[{type:"text" as const,text:JSON.stringify({
     error:e instanceof Error && /^[A-Z_]+$/.test(e.message)?e.message:fileError(e),
+    running_writers:e instanceof RepoBusyError?e.running_writers:undefined,
     reason:e instanceof BridgePreflightError?e.reason:undefined
   })}]}));
 }
@@ -69,6 +70,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
   server.registerTool("codex_review",{description:"只读评审。一次性独立调查传 ephemeral=true，省略 thread_id，凭 job_id 取结果。",inputSchema:z.object({...input,ephemeral:z.boolean().optional().describe("传 true 发起不保存线程的一次性评审，须省略 thread_id。")}).strict(),annotations:annotations("只读评审",true,false,false,true)},args=>safe(()=>jobs.submit("review",{...args,autoReview:full,allow_queue: full ? args.allow_queue : false})));
   server.registerTool("codex_execute",{description:"执行已授权的项目任务。需要从历史分叉并执行时，在同一次调用中传 fork_from。后续独立任务可多次执行，每次沿用返回的子线程 thread_id。",inputSchema:{
     ...input,
+    allow_parallel:z.boolean().default(false).describe("仅在用户明确同意同仓并发写入后传 true，仍禁止同线程并发。"),
     full_access:z.boolean().default(false).describe("默认 false。仅对白名单内的实际项目按需启用全权限沙箱，须获得用户明确授权。"),
     fork_from:z.object({
       thread_id:threadId.describe("分叉来源的父线程 ID。"),

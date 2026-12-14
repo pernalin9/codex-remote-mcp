@@ -149,6 +149,9 @@ export function queuedTurnResult(turn:ThreadTurnsListResponse["data"][number],d:
   }
   if(typeof turn.completedAt==="number" && (turn.status==="failed" || turn.status==="interrupted"))throw Error("QUEUE_TURN_"+turn.status.toUpperCase());
 }
+export function turnText(input:Review){
+  return input.prompt+(input.parallelContext?.()??"")+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.\nIf a generated or referenced media/document file should be previewed or downloaded by the user, optionally include [[PREVIEW_FILE: relative/path | optional caption]] on its own line.";
+}
 export function desktopQueue(exe:string){
   return {
     async submit(input:Review,cwd:string,id:string,signal:AbortSignal,callbacks:Callbacks){
@@ -157,6 +160,7 @@ export function desktopQueue(exe:string){
       return withAppServer(exe,cwd,signal,15_000,async rpc=>{
         const {thread}=await rpc.request<ThreadReadResponse>("thread/read",{threadId,includeTurns:false});
         if(thread.id!==threadId || !exposedDirectory(thread.cwd,cwd))throw Error("THREAD_PROJECT_MISMATCH");
+        input.recordTitle?.(thread.name);
         const latest=(await page(rpc,threadId,1)).data[0];
         const projectless=input.projectless || isProjectlessDirectory(cwd);
         if(projectless){
@@ -175,10 +179,11 @@ export function desktopQueue(exe:string){
         signal.throwIfAborted();
         // Commit intent before the only send. Loss of the acknowledgement always
         // leads to read-only reconciliation using the same client message ID.
+        const text=turnText(input);
         callbacks.record(delivery);
         try{
           await rpc.request("thread/queue/add",{threadId,clientUserMessageId:id,input:[
-            {type:"text",text:input.prompt+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.\nIf a generated or referenced media/document file should be previewed or downloaded by the user, optionally include [[PREVIEW_FILE: relative/path | optional caption]] on its own line.",text_elements:[]}
+            {type:"text",text,text_elements:[]}
           ]});
           callbacks.phase("queued");
         }catch(e){

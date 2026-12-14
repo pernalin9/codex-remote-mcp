@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import express, { type Request, type Response } from "express";
 import { checked, checkedFile, fileError, openRegularFile, parts, permitted } from "./file-ops.js";
-import type { Jobs } from "./jobs.js";
+import { type Jobs, RepoBusyError } from "./jobs.js";
 import { exposedDirectory, isProjectlessDirectory } from "./projects.js";
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -740,7 +740,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
         : code === "SERVER_RESTARTING" ? 503
         : code === "invalid_multipart" || code === "use_put_or_single_file_multipart" ? 400
         : 403;
-      if (!res.headersSent) res.status(status).json({ error: code });
+      if (!res.headersSent) res.status(status).json({ error: code, running_writers: err instanceof RepoBusyError ? err.running_writers : undefined });
     }
   };
 

@@ -10,7 +10,8 @@
 - **读取与检索历史**：查指定会话用 `codex_get_project(repo, thread_id)`（`view="outline"` 看轮次目录选分叉点，`last_turns` 读末尾结论，勿混用两类分页参数）。按关键词跨项目找会话标题直接用 `codex_get_project(query="关键词")`（省略 `repo` 跨全部开放项目）；仅当标题未命中、需深搜正文或历史归档时，派 `codex_review(ephemeral=true, profile="probe")` 查本机历史。
 - **队列兜底与分叉剪枝**：
   - **常规续接**：普通文本续接默认自动走桌面队列兜底（建议带稳定 `idempotency_key`）。
-  - **繁忙与核对（`THREAD_BUSY` / `REPO_BUSY` / `CHECK_ORIGINAL_THREAD`）**：遇繁忙先调 `codex_list_jobs` 核对在途任务；收到 `CHECK_ORIGINAL_THREAD` 时核对原会话，勿重复投递。
+  - **同仓繁忙**：`codex_execute` 返回 `REPO_BUSY`（含任务失败结果）时立即停止轮询。根据 `running_writers` 严格按以下模板向用户确认，不得改写或润色：`项目正在跑任务 A，可能存在冲突风险，要并发执行吗？` 将“任务 A”替换为在途任务的实际标题/摘要，多任务时并列列出。仅在用户明确同意后才带 `allow_parallel=true` 重调 `codex_execute`。若上次已有失败的 `job_id`，新请求须换用新的幂等键。
+  - **同线程繁忙**：`THREAD_BUSY` 时用 `codex_list_jobs` 核对原线程，`allow_parallel` 不能绕过同线程限制。收到 `CHECK_ORIGINAL_THREAD` 时核对原会话，勿重复投递。
   - **未投递或推翻旧方案分叉（`QUEUE_NOT_SUBMITTED` / 外部写锁 / 主线偏题或废弃方案）**：从合适已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_fork`），并在首条消息补齐锚点后仍有效的约束。
 
 ## 权限、档位与评审吸收

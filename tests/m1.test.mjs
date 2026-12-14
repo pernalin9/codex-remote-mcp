@@ -120,6 +120,7 @@ test("native desktop queue inherits settings and accepts pending and active turn
         case "thread/resume": return send({thread,cwd:thread.cwd,sandbox:{type:"workspaceWrite"}});
         case "thread/queue/list": return send({data:[{id:"pending"}]});
         case "thread/queue/add":
+          fs.writeFileSync("queue-text",params.input[0].text);
           fs.writeFileSync("queue-client",params.clientUserMessageId);
           return send({});
         case "thread/turns/list":
@@ -225,6 +226,13 @@ test("native desktop queue inherits settings and accepts pending and active turn
     const result=await jobs.submit("review",{repo:"Other",thread_id:thread.id,prompt:"review",network_access:true,wait_seconds:5});
     assert.equal(result.delivery,"desktop_queue");
     assert.equal(result.model_used,thread.model);
+    db.prepare("INSERT INTO jobs(id,root,mode,status,started,result) VALUES('other',?,'execute','running',?,'{}')").run(cwd,Date.now());
+    db.exec("INSERT INTO job_metadata(id,title) VALUES('other','其他任务')");
+    const queued=await jobs.submit("execute",{repo:"Other",thread_id:thread.id,prompt:"continue",allow_parallel:true,wait_seconds:5});
+    assert.equal(queued.delivery,"desktop_queue");
+    const text=fs.readFileSync(path.join(cwd,"queue-text"),"utf8");
+    assert.match(text,/^continue[\s\S]*参考数据[\s\S]*其他任务[\s\S]*停止冲突部分操作/);
+    assert.ok(!text.includes(queued.job_id));
   }finally{
     await jobs.shutdown();
     db.close();

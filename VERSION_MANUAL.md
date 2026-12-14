@@ -11,6 +11,9 @@
 
 ## 增量版本记录
 
+### v0.6.2
+- **升级动作**：`git pull` → `npm run build` → 等在途任务结束后执行 `npm run ctl -- restart`（启动时自动迁移 SQLite）→ 在 Gemini 的 **Tool Schemas** 点击 **Sync schema**，确认 `codex_execute` 有 `allow_parallel`，再调用 `codex_start(include_rules=true, mode=...)` 刷新 `REPO_BUSY` 协作规则。
+
 ### v0.6.1
 - **升级动作**：`git pull` → `npm run build` → `npm run ctl -- restart` → 在 Gemini 的 **Tool Schemas** 点击 **Sync schema**，再调用 `codex_start(include_rules=true, mode=...)` 加载协作规则。
 
