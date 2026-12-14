@@ -128,6 +128,45 @@ test("OAuth accepts RFC 8252 loopback redirect URIs and rejects arbitrary origin
   assert.ok((await p1.text()).includes("授权码最长有效 5 分钟"));
 });
 
+test("ATTACH_FILE and PREVIEW_FILE prefer exact paths, infer one project and reject ambiguity",async t=>{
+  const fixture=configuredBridge(t);
+  const {createApp}=await fixture("mcp");
+  const {resolveProjectPath}=await fixture("projects");
+  const root=await resolveProjectPath("pic");
+  const put=dir=>{
+    fs.mkdirSync(path.join(root,dir,"src"),{recursive:true});
+    fs.writeFileSync(path.join(root,dir,"src","sample.txt"),dir||"direct");
+  };
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const app=createApp(db,issuer,async()=>({thread_id:"test",truncated:false,
+    final_response:"[[ATTACH_FILE: src/sample.txt:1-1]]\n[[PREVIEW_FILE: src/sample.txt | sample]]"}),async()=>({}),async()=>({}),{});
+  const check=async expected=>{
+    const job=await app.locals.jobs.submit("review",{repo:"pic",prompt:"test"});
+    const item=job.attached_files[0];
+    if(!expected){
+      assert.equal(item.skipped_reason,"not_found");
+      assert.equal(job.shared_preview,undefined);
+    }else{
+      assert.equal(item.path,expected);
+      assert.equal(job.shared_preview.items[0].path,expected);
+      assert.equal(job.shared_preview.items[0].caption,"sample");
+    }
+  };
+  for(const dir of [".git","node_modules","Generated","dist","too/deep"])put(dir);
+  const outside=path.join(path.dirname(root),"outside");
+  fs.mkdirSync(path.join(outside,"src"),{recursive:true});
+  fs.writeFileSync(path.join(outside,"src","sample.txt"),"outside");
+  fs.symlinkSync(outside,path.join(root,"escape"),"junction");
+  await check();
+  put("one");
+  await check("one/src/sample.txt");
+  put("two");
+  await check();
+  put("");
+  await check("src/sample.txt");
+});
+
 test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradation, and upload loop", async t => {
   const fixture = configuredBridge(t);
   const [{ createApp }, { createStart, createGetProject }, { threadManagement }, { resolveProjectPath }] = await Promise.all([

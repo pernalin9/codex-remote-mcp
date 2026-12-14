@@ -20,7 +20,14 @@ export function checked(root:string,target:string){
   return real;
 }
 export function permitted(rel:string){
-  if(parts(rel).some(p=>/^(\.git|\.env(?:\..*)?|id_rsa.*|.*\.(pem|key|pfx|p12)|.*password.*\.txt)$/i.test(p)) || /(?:^|[\\/])\.codex[\\/]auth\.json$/i.test(rel)) throw Error("blocked_sensitive_path");
+  const segments=parts(rel);
+  for(const [index,segment] of segments.entries()){
+    if(/\.(example|sample|template)$/i.test(segment))continue;
+    if(/^(\.git|\.env(?:\..*)?|id_rsa.*|.*\.(pem|key|pfx|p12)|.*password.*\.txt)$/i.test(segment) ||
+      (segments[index-1]?.toLowerCase()===".codex" && segment.toLowerCase()==="auth.json")){
+      throw Error("blocked_sensitive_path");
+    }
+  }
 }
 export function checkedFile(root:string,relative:string) {
   permitted(relative);
@@ -124,7 +131,8 @@ export function readFile(root:string,o:ReadOptions){
   let content="",firstReturned=0,lastReturned=0,nextLine:number|undefined;
   const cap=o.max_chars??20000;
   for(const i of indices){
-    const line=(lastReturned?"\n":"")+(o.with_line_numbers===false?"":"L"+i+": ")+lines[i-1];
+    const separator=!lastReturned ? "" : i>lastReturned+1 ? "\n---\n" : "\n";
+    const line=separator+(o.with_line_numbers===false?"":"L"+i+": ")+lines[i-1];
     const remaining=cap-content.length;
     const cost=line.length<=remaining ? escapedTextBytes(line) : Infinity;
     if(cost>responseBytes){
@@ -152,14 +160,21 @@ export interface ListOptions {
   max_depth?:number;
   limit?:number;
   filter?:string;
+  exclude?:string[];
 }
 const scanLimit=5000;
+const skippedDirs=new Set(["node_modules","dist","build","out","target",".next","coverage","__pycache__","generated"]);
 function permittedListPath(relative:string){
   permitted(relative);
   if(parts(relative).some(part=>part.toLowerCase()==="node_modules"))throw Error("blocked_sensitive_path");
 }
 
-export function listFiles(root:string,{subdir,max_depth=3,limit=100,filter}:ListOptions) {
+export function listFiles(root:string,{subdir,max_depth=3,limit=100,filter,exclude=[]}:ListOptions) {
+  const exclusions=exclude.map(item=>item.replaceAll("\\","/").toLowerCase());
+  const excluded=(name:string,relative:string)=>{
+    const leaf=name.toLowerCase(),full=relative.toLowerCase();
+    return exclusions.some(item=>item.includes("/") ? full.startsWith(item) || full+"/"===item : leaf===item);
+  };
   let start=root, prefix="";
   if(subdir!==undefined){
     permittedListPath(subdir);
@@ -193,6 +208,7 @@ export function listFiles(root:string,{subdir,max_depth=3,limit=100,filter}:List
         try{
           // A literal backslash in a POSIX name cannot be addressed by the MCP path syntax.
           if(child.name.includes("\\"))continue;
+          if(excluded(child.name,name) || (child.isDirectory() && skippedDirs.has(child.name.toLowerCase())))continue;
           permittedListPath(name);
           if(!child.isDirectory() && !child.isFile())continue;
           stat=fs.lstatSync(candidate);
@@ -332,22 +348,54 @@ export function writeFile(root:string,filename:string,input:string|WriteOptions,
   }
   return {written_path,size_bytes:data.length,sha256:hash(data)};
 }
+// Only attachment markers may infer a missing project prefix. Explicit reads stay exact.
+export function resolveAttachmentPath(root:string,relative:string){
+  const regular=(name:string)=>{
+    const real=checkedFile(root,name);
+    if(!fs.lstatSync(real).isFile())throw Error("not_regular_file");
+    return relativeToRoot(root,real).split(path.sep).join("/");
+  };
+  try{return regular(relative);}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;
+    let found:string|undefined;
+    for(const child of fs.readdirSync(root,{withFileTypes:true})){
+      if(!child.isDirectory() || skippedDirs.has(child.name.toLowerCase()) || child.name.includes("\\"))continue;
+      let candidate:string;
+      try{
+        permittedListPath(child.name);
+        const directory=path.join(root,child.name);
+        if(diskPathKey(checked(root,directory))!==diskPathKey(directory))continue;
+        candidate=regular(child.name+"/"+relative);
+        if(diskPathKey(parts(candidate)[0])!==diskPathKey(child.name))continue;
+      }catch{continue;}
+      if(found)throw error;
+      found=candidate;
+    }
+    if(!found)throw error;
+    return found;
+  }
+}
+
 export function attachments(root:string,text:string){
   const result:Record<string,unknown>[]=[],seen=new Set<string>();
   let available=18000,n=0;
   for(const match of text.matchAll(/^\[\[ATTACH_FILE:\s*([^\r\n\]]+?)\]\]\s*$/gm)){
     if(++n>10)break;
     const [,file,a,b]=/^(.*?)(?::(\d+)-(\d+))?$/.exec(match[1].trim())!;
-    const start=Number(a??1),end=Number(b??150),key=JSON.stringify([diskPathKey(file.replaceAll("\\","/")),start,end]);
-    if(seen.has(key))continue;
-    seen.add(key);
+    const start=Number(a??1),end=Number(b??150);
+    let resolved=file;
     try{
       if(result.filter(x=>"content" in x).length>=3 || end-start>=200 || available<=0)throw Error("budget_exceeded");
       if(start<1||end<start)throw Error("invalid_range");
-      const chunk=readFile(root,{relative_path:file,start_line:start,end_line:end,max_chars:available+1});
+      resolved=resolveAttachmentPath(root,file);
+      const key=JSON.stringify([diskPathKey(resolved),start,end]);
+      if(seen.has(key))continue;
+      seen.add(key);
+      const chunk=readFile(root,{relative_path:resolved,start_line:start,end_line:end,max_chars:available+1});
       if(chunk.truncated || chunk.content.length>available)throw Error("budget_exceeded");
-      result.push({path:file,start_line:start,end_line:end,content:chunk.content});available-=chunk.content.length;
-    }catch(e){result.push({path:file,skipped_reason:fileError(e)});}
+      result.push({path:resolved,start_line:start,end_line:end,content:chunk.content});available-=chunk.content.length;
+    }catch(e){result.push({path:resolved,skipped_reason:fileError(e)});}
   }
   return result;
 }

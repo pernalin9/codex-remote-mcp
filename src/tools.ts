@@ -109,6 +109,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       subdir:str.optional().describe("相对仓库根的子目录，省略时从仓库根开始。"),
       max_depth:z.number().int().min(1).max(6).default(3).describe("相对子目录的遍历深度，直接子项为 1，默认 3。"),
       limit:z.number().int().min(1).max(300).default(100).describe("最多返回的条目数，默认 100。达到扫描或响应预算时也会标记 truncated。"),
+      exclude:z.array(str).max(20).optional().describe("额外排除的名称或相对路径前缀，最多 20 项。"),
       filter:str.optional().describe("匹配仓库相对路径的大小写不敏感子串，例如 .ts。")
     },annotations:annotations("浏览项目目录",true)
   },a=>safe(async()=>listFiles(await resolveProjectPath(a.repo),a)));

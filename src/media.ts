@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import express, { type Request, type Response } from "express";
-import { checked, checkedFile, fileError, openRegularFile, parts, permitted } from "./file-ops.js";
+import { checked, checkedFile, fileError, openRegularFile, parts, permitted, resolveAttachmentPath } from "./file-ops.js";
 import { type Jobs, RepoBusyError } from "./jobs.js";
 import { exposedDirectory, isProjectlessDirectory } from "./projects.js";
 
@@ -425,7 +425,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       const caption = sep >= 0 ? raw.slice(sep + 1).trim().slice(0, 500) : undefined;
       if (!filePart) continue;
       try {
-        const normalized = parts(filePart).join("/");
+        const normalized = resolveAttachmentPath(root, filePart);
         const key = process.platform === "win32" ? normalized.toLowerCase() : normalized;
         if (seen.has(key)) continue;
         const { fd } = openRegularFile(root, normalized, MAX_STREAM_BYTES);

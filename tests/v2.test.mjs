@@ -813,6 +813,60 @@ test("MCP describes every parameter and aligns submit and result waits",async t=
   assert.ok(rejected.result?.isError || rejected.error);
 });
 
+test("template exemptions are segment-local across listing, reading and attachments",t=>{
+  const root=fixture(t).home;
+  const safe=[".env.example","cert.pem.example","config.key.Template","id_rsa.SAMPLE"];
+  const forbidden=[".env",".env.local",".git/.env.example",".codex/auth.json",".env.private/config.key.template","cert.pem/.env.example"];
+  for(const name of [...safe,...forbidden]){
+    const file=path.join(root,name);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,"fixture");
+  }
+  const files=listFiles(root,{}).entries.filter(e=>e.type==="file").map(e=>e.path);
+  assert.deepEqual(files.sort(),safe.sort());
+  for(const relative_path of safe){
+    assert.equal(readFile(root,{relative_path}).content,"L1: fixture");
+    assert.equal(attachments(root,"[[ATTACH_FILE: "+relative_path+"]]")[0].content,"L1: fixture");
+  }
+  for(const relative_path of forbidden){
+    assert.throws(()=>readFile(root,{relative_path}),/blocked_sensitive_path/);
+    assert.equal(attachments(root,"[[ATTACH_FILE: "+relative_path+"]]")[0].skipped_reason,"blocked_sensitive_path");
+  }
+});
+
+test("directory noise defaults, explicit drill-down and optional exclusions apply through MCP",async t=>{
+  const f=runtimeFixture(t);
+  const dirs=["node_modules","Dist","build","out","target",".next","coverage","__pycache__","src/Generated","src/lib","src/extra"];
+  for(const dir of dirs){
+    fs.mkdirSync(path.join(f.target,dir),{recursive:true});
+    fs.writeFileSync(path.join(f.target,dir,"test.txt"),"fixture");
+  }
+  const rpc=await mcpFixture(f,async()=>{});
+  const call=async args=>(await rpc("tools/call",{name:"repo_list_files",arguments:{repo:"Target",...args}})).result;
+  const files=async args=>JSON.parse((await call(args)).content[0].text).entries.map(e=>e.path).sort();
+  assert.deepEqual(await files({}),["app-server","src","src/extra","src/extra/test.txt","src/lib","src/lib/test.txt"]);
+  assert.deepEqual(await files({subdir:"Dist"}),["Dist/test.txt"]);
+  assert.deepEqual(await files({subdir:"src/Generated"}),["src/Generated/test.txt"]);
+  assert.ok((await call({subdir:"node_modules"})).isError);
+  assert.deepEqual(await files({exclude:["SRC/EX","Lib","APP-SERVER"]}),["src"]);
+  assert.deepEqual(await files({exclude:["TEST.txt"]}),["app-server","src","src/extra","src/lib"]);
+  assert.ok((await call({exclude:Array(21).fill("x")})).isError);
+});
+
+test("search separators fit the page budget with no dangling or leading separator",t=>{
+  const root=fixture(t).home;
+  const relative_path="search.txt";
+  fs.writeFileSync(path.join(root,relative_path),"hit\nhit\nno\nhit\n");
+  const search=args=>readFile(root,{relative_path,search_query:"hit",context_lines:0,...args});
+  assert.equal(search().content,"L1: hit\nL2: hit\n---\nL4: hit");
+  assert.equal(search({with_line_numbers:false,max_chars:15}).content,"hit\nhit\n---\nhit");
+  const first=search({with_line_numbers:false,max_chars:14});
+  assert.equal(first.content,"hit\nhit");
+  assert.equal(first.next_start_line,4);
+  assert.equal(search({start_line:4}).content,"L4: hit");
+  assert.equal(search({context_lines:1}).content,"L1: hit\nL2: hit\nL3: no\nL4: hit");
+});
+
 test("MCP pages heavily escaped file text before the response fallback",async t=>{
   const f=runtimeFixture(t);
   const rpc=await mcpFixture(f,async()=>({thread_id:threadId,final_response:"ok",truncated:false}));
