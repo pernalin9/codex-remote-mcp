@@ -112,7 +112,7 @@ test("M0 OAuth discovery, Google callbacks, client authentication, revocation an
     assert.equal(image.headers.get("content-type"),"image/png");
     assert.equal(Buffer.from(await image.arrayBuffer()).readUInt32BE(16),512);
     const tools = await rpc(origin,tokens.access_token,"tools/list",{});
-    assert.deepEqual(tools.tools.map(t=>t.name).sort(),["codex_cancel_task","codex_execute","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread","repo_list_files","repo_preview","repo_read_file","repo_upload_url","repo_write_file"]);
+    assert.deepEqual(tools.tools.map(t=>t.name).sort(),["codex_cancel_task","codex_execute","codex_get_project","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread","repo_list_files","repo_preview","repo_read_file","repo_upload_url","repo_write_file"]);
     for (const tool of tools.tools) assert.equal(tool.annotations.readOnlyHint,tool.name!=="codex_thread",tool.name);
     const annotations=name=>tools.tools.find(t=>t.name===name).annotations;
     assert.equal(annotations("codex_thread").destructiveHint,false);
@@ -367,7 +367,7 @@ acceptance("BRIDGE_CANCEL_LIVE","cancellation interrupts and releases the thread
     let next=await tool("codex_review",{repo,thread_id:job.thread_id,profile:"probe",prompt:"仅回复 resumed，不使用工具。",wait_seconds:10});
     while(next.status==="running")next=await tool("codex_get_result",{job_id:next.job_id,wait_seconds:10});
     assert.equal(next.status,"completed",JSON.stringify(next));
-    const tail=await tool("codex_start",{repo,thread_id:job.thread_id,last_turns:1});
+    const tail=await tool("codex_get_project",{repo,thread_id:job.thread_id,last_turns:1});
     assert.equal(tail.anchor_turn_id,next.turn_id);
     assert.ok(tail.messages.some(m=>m.role==="assistant" && m.text.includes("resumed")));
     assert.ok(tail.messages.every(m=>m.turn_id===next.turn_id));
@@ -395,7 +395,7 @@ acceptance("BRIDGE_EPHEMERAL_LIVE","ephemeral probe without a persistent thread"
     const db=new DatabaseSync(path.join(directory,"oauth.sqlite"),{readOnly:true});
     let id;try{id=db.prepare("SELECT thread FROM jobs WHERE id=?").get(job.job_id).thread;}finally{db.close();}
     assert.ok(id);
-    const listed=await call("codex_start",{repo,limit:50});
+    const listed=await call("codex_get_project",{repo,limit:50});
     assert.deepEqual(listed.warnings,[]);assert.ok(listed.recent_threads.every(t=>t.thread_id!==id));
     const state=new DatabaseSync(path.join(process.env.CODEX_HOME??path.join(process.env.USERPROFILE,".codex"),"state_5.sqlite"),{readOnly:true});
     try{assert.equal(state.prepare("SELECT id FROM threads WHERE id=?").get(id),undefined);}finally{state.close();}

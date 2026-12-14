@@ -5,7 +5,7 @@ import {BridgePreflightError,Jobs,RepoBusyError,defaultWaitSeconds} from "./jobs
 import {fileError,listFiles,readFile,writeFile} from "./file-ops.js";
 import {resolveProjectPath} from "./projects.js";
 import {reply} from "./tool-response.js";
-import type {StartTool} from "./start.js";
+import type {StartTool,ProjectTool} from "./start.js";
 import type { MediaItemInput } from "./media.js";
 export interface MediaOps {
   createMediaView(root: string, items: MediaItemInput[], title?: string): unknown;
@@ -16,7 +16,7 @@ const wait=z.number().int().min(0).max(50).default(defaultWaitSeconds).describe(
 const repoName=str.describe("项目名或别名");
 const threadId=z.string().uuid().describe("线程 ID");
 const offset=z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional();
-export function safe(fn:()=>unknown){
+function safe(fn:()=>unknown){
   return Promise.resolve().then(fn).then(reply).catch(e=>({isError:true,content:[{type:"text" as const,text:JSON.stringify({
     error:e instanceof Error && /^[A-Z_]+$/.test(e.message)?e.message:fileError(e),
     running_writers:e instanceof RepoBusyError?e.running_writers:undefined,
@@ -26,7 +26,7 @@ export function safe(fn:()=>unknown){
 function annotations(title:string,readOnlyHint:boolean,destructiveHint=false,idempotentHint=readOnlyHint,openWorldHint=false){
   return {title,readOnlyHint,destructiveHint,idempotentHint,openWorldHint};
 }
-export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:boolean,manage:ThreadManagement,
+export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:boolean,getProject:ProjectTool,manage:ThreadManagement,
   restartBridge?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>,media?:MediaOps,localOnly=false,
   update?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>){
   const input={
@@ -45,6 +45,20 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       .describe("PNG/JPEG/GIF/WebP，每张≤10 MiB")
   };
   const access=()=>{if(!full)throw Error("RELINK_REQUIRED");};
+  server.registerTool("codex_get_project",{
+    description:"查看项目、搜索会话标题或读取线程历史。",
+    inputSchema:{
+      repo:repoName.optional().describe("项目名或别名，可跨项目搜索"),
+      query:z.string().trim().min(1).max(200).optional().describe("标题子串"),
+      limit:z.number().int().min(1).max(50).default(20).describe("会话或轮次目录页大小"),
+      thread_id:threadId.optional().describe("读历史，需 repo"),
+      view:z.enum(["full","outline"]).default("full").describe("正文或轮次目录"),
+      cursor:z.string().min(1).max(2048).optional().describe("目录 next_cursor"),
+      offset:offset.describe("正文 next_offset"),
+      last_turns:z.number().int().min(1).max(20).optional().describe("正文最近轮数"),
+      anchor_turn_id:z.string().min(1).max(128).optional().describe("固定最近轮次窗口")
+    },annotations:annotations("查看项目与会话",true)
+  },(args,extra)=>safe(()=>getProject(args,extra.signal)));
   const namedThread={repo:repoName,thread_id:threadId,title:z.string().trim().min(1).max(120).describe("线程标题")};
   server.registerTool("codex_thread",{
     description:"从已完成轮次分叉或重命名线程。",

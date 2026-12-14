@@ -12,7 +12,7 @@ import { installOAuth } from "./oauth.js";
 import { installMedia } from "./media.js";
 import type { StartTool, ProjectTool } from "./start.js";
 import {Jobs,type BridgeRestartOps} from "./jobs.js";
-import {registerTools,safe} from "./tools.js";
+import {registerTools} from "./tools.js";
 import { type Reviewer } from "./app-server-client.js";
 
 export function redactLogPath(p: string): string {
@@ -89,28 +89,16 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
       : "首次使用请先调用 codex_start(include_rules=true, mode=...)。模式自检：检查你当前可用工具——不能直接执行 Shell/终端命令传 mode=\"chat\"；能执行 Shell/终端命令但处于云端隔离容器（不可直读宿主机路径）传 mode=\"task\"；直接运行在宿主机本地工作区传 mode=\"local\"。后续严格遵循返回的 workflow_rules。";
     const server = new McpServer({name:"codex-remote-mcp",version:LOCAL_VERSION,icons:[{src:base+"/codex-remote.png",mimeType:"image/png",sizes:["512x512"]}]},{instructions});
     server.registerTool("codex_start",{
-      description:"加载协作规则与状态，传 query、thread_id 或 limit 时仅查项目和会话。",
-      inputSchema:{
+      description:"加载协作规则、项目、档位与最近会话。",
+      inputSchema:z.object({
         repo:z.string().trim().min(1).max(512).optional().describe("项目名或别名"),
         include_rules:z.boolean().default(true).describe("附协作规则"),
-        mode:z.enum(["chat","task","local"]).default(defaultMode).describe("协作模式"),
-        query:z.string().trim().min(1).max(200).optional().describe("标题子串，默认跨项目"),
-        limit:z.number().int().min(1).max(50).optional().describe("项目或目录页大小，默认20"),
-        thread_id:z.string().uuid().optional().describe("读历史，需 repo"),
-        view:z.enum(["full","outline"]).optional().describe("正文或轮次目录"),
-        cursor:z.string().min(1).max(2048).optional().describe("目录 next_cursor"),
-        offset:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe("正文 next_offset"),
-        last_turns:z.number().int().min(1).max(20).optional().describe("正文最近轮数"),
-        anchor_turn_id:z.string().min(1).max(128).optional().describe("固定最近轮次窗口")
-      },
+        mode:z.enum(["chat","task","local"]).default(defaultMode).describe("协作模式")
+      }).strict(),
       annotations:{title:"开始 Codex 协作",readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}
     },async(input,extra)=>{
-      const {repo,mode,include_rules,...lookup}=input;
-      if(Object.values(lookup).some(value=>value!==undefined)){
-        return safe(()=>getProject({repo,...lookup},extra.signal));
-      }
       try {
-        const result=await start({repo,mode,include_rules},extra.signal);
+        const result=await start(input,extra.signal);
         const response={structuredContent:result,content:[{type:"text" as const,text:JSON.stringify(result)}]};
         if (Buffer.byteLength(JSON.stringify(response),"utf8")>126*1024) throw new Error("START_RESPONSE_TOO_LARGE");
         return response;
@@ -120,7 +108,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
         return {isError:true,content:[{type:"text",text:JSON.stringify({error:code})}]};
       }
     });
-    registerTools(server,jobs,start,full,manage,bridgeRestart &&
+    registerTools(server,jobs,start,full,getProject,manage,bridgeRestart &&
       ((force,key)=>jobs.restartBridge(force,key,bridgeRestart,run=>afterHttpResponse(res,run))),
       localOnly ? undefined : media, localOnly, updater && bridgeRestart &&
         ((force,key)=>updater.request(jobs,bridgeRestart,force,key,run=>afterHttpResponse(res,run))));

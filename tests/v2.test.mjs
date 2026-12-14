@@ -775,20 +775,29 @@ async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater,man
   return rpc;
 }
 
-test("start keeps repo-only opening separate from project list, title search and history",async t=>{
+test("codex_start only opens sessions and codex_get_project handles projects, search and history",async t=>{
   const f=runtimeFixture(t);
   const opening=async input=>({mode:input.mode,repos:[]});
   const {createGetProject}=await f.module("start");
   const rpc=await mcpFixture(f,async()=>{},opening,undefined,true,undefined,{},createGetProject(process.execPath));
+  const open=args=>rpc("tools/call",{name:"codex_start",arguments:args});
+  assert.equal((await open({repo:"alias"})).result.structuredContent.mode,"chat");
+  for(const args of [{query:"match"},{thread_id:threadId},{limit:5},{view:"outline"},{offset:1}]){
+    const invalid=await open(args);
+    assert.ok(invalid.result?.isError || invalid.error);
+  }
   const call=async args=>{
-    const {result}=await rpc("tools/call",{name:"codex_start",arguments:args});
+    const {result}=await rpc("tools/call",{name:"codex_get_project",arguments:args});
     return JSON.parse(result.content[0].text);
   };
-  assert.equal((await call({repo:"alias"})).mode,"chat");
+  assert.equal((await call({repo:"alias"})).name,"Target");
   assert.equal((await call({repo:"alias",limit:5})).name,"Target");
   assert.equal((await call({query:"match"})).query,"match");
   const history={repo:"alias",thread_id:threadId};
-  assert.equal((await call({...history,view:"outline"})).next_cursor,"older");
+  const outline=await call({...history,view:"outline"});
+  assert.equal(outline.next_cursor,"older");
+  const older=await call({...history,view:"outline",cursor:outline.next_cursor});
+  assert.equal(older.turns[0].turn_id,"old");
   assert.equal((await call({...history,last_turns:1})).anchor_turn_id,"new");
   assert.equal((await call({thread_id:threadId})).error,"UNKNOWN_REPO");
 });
@@ -825,7 +834,7 @@ test("MCP describes every parameter and aligns submit and result waits",async t=
   const f=runtimeFixture(t);
   const rpc=await mcpFixture(f,async()=>({thread_id:threadId,final_response:"ok",truncated:false}));
   const {result:{tools}}=await rpc("tools/list",{});
-  assert.equal(tools.length,12);
+  assert.equal(tools.length,13);
   assert.ok(JSON.stringify(tools).length<15655);
   for(const {name,inputSchema} of tools){
     assert.equal(inputSchema.type,"object");
@@ -833,6 +842,14 @@ test("MCP describes every parameter and aligns submit and result waits",async t=
     for(const [key,property] of Object.entries(inputSchema.properties))assert.ok(property.description,name+"."+key);
   }
   const schema=name=>tools.find(tool=>tool.name===name).inputSchema.properties;
+  assert.deepEqual(Object.keys(schema("codex_start")).sort(),["include_rules","mode","repo"]);
+  const project=tools.find(tool=>tool.name==="codex_get_project");
+  assert.equal(project.annotations.readOnlyHint,true);
+  assert.equal(project.annotations.destructiveHint,false);
+  assert.deepEqual(Object.keys(schema("codex_get_project")).sort(),
+    ["anchor_turn_id","cursor","last_turns","limit","offset","query","repo","thread_id","view"]);
+  assert.equal(schema("codex_get_project").limit.default,20);
+  assert.equal(schema("codex_get_project").view.default,"full");
   assert.deepEqual(schema("codex_thread").action.enum,["fork","rename"]);
   assert.equal(schema("codex_thread").title.maxLength,120);
   const {minimum,maximum,default:count}=schema("codex_get_result").limit;

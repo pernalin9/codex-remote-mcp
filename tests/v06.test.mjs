@@ -86,7 +86,10 @@ test("mode-sliced workflow rules preserve unmarked text and slice chat/task/loca
     assert.ok(text.includes('codex_thread(action="fork"'));
     assert.ok(text.includes("codex_get_result(thread_id=...)"));
     assert.equal(text.includes("单文件阅读与行内搜索用 `repo_read_file`"),mode!=="local");
-    assert.doesNotMatch(text,/codex_(?:get_project|list_jobs|rename_thread|fork)\b/);
+    assert.ok(text.includes("codex_get_project(repo, thread_id)"));
+    assert.ok(text.includes('codex_get_project(query="关键词")'));
+    assert.doesNotMatch(text,/codex_start\((?:repo, thread_id|query=)/);
+    assert.doesNotMatch(text,/codex_(?:list_jobs|rename_thread|fork)\b/);
     assert.ok([...text].length <= 10000);
   }
   assert.ok(readWorkflowRules("chat").text.includes("Chat 模式"));
@@ -305,7 +308,7 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
   assert.equal((await fetch(origin + "/v/" + view.view_id)).status, 404);
 });
 
-test("private pipe /mcp/local exposes trimmed 7-tool local set and is unreachable on TCP HTTP", async t => {
+test("private pipe /mcp/local exposes trimmed 8-tool local set and is unreachable on TCP HTTP", async t => {
   const fixture = configuredBridge(t);
   const [{ createApp }, { createStart, createGetProject }, { threadManagement }, { publishInstance, readInstance, controlAddress }] = await Promise.all([
     fixture("mcp"), fixture("start"), fixture("thread-management"), fixture("instance")
@@ -352,10 +355,12 @@ test("private pipe /mcp/local exposes trimmed 7-tool local set and is unreachabl
   const listed = await pipeRpc({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   assert.equal(listed.status, 200);
   const names = listed.body.result.tools.map(x => x.name).sort();
-  assert.deepEqual(names,["codex_cancel_task","codex_execute","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread"]);
+  assert.deepEqual(names,["codex_cancel_task","codex_execute","codex_get_project","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread"]);
   assert.ok(JSON.stringify(listed.body.result.tools).length<10375);
   assert.ok(!names.some(n => n.startsWith("repo_")));
 
   const started = await pipeRpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "codex_start", arguments: { repo: "pic" } } });
   assert.equal(started.body.result.structuredContent.mode, "local");
+  const project = await pipeRpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "codex_get_project", arguments: { repo: "pic" } } });
+  assert.equal(JSON.parse(project.body.result.content[0].text).name, "Picsort");
 });
