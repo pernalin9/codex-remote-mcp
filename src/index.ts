@@ -66,7 +66,8 @@ try {
   try {
     const ops=preflight?undefined:bridgeRestartOperations(data);
     const updater=preflight?undefined:new Updater();
-    const app = createApp(db,base,createReviewer(exe),createStart(exe,updater?.notices),createGetProject(exe),threadManagement(exe),
+    const start=createStart(exe,updater?.notices);
+    const app = createApp(db,base,createReviewer(exe),start,createGetProject(exe),threadManagement(exe),
       ops,updater);
     const server = app.listen(port,"127.0.0.1");
     server.keepAliveTimeout = 120_000;

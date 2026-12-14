@@ -12,7 +12,8 @@ import {configuredBridge} from "./config-fixture.mjs";
 import {modelCatalog,selectModel} from "../dist/models.js";
 import {compareVersions,ReleaseFeed,releaseNotices} from "../dist/release.js";
 import {updateSettings} from "../dist/runtime.js";
-import {Updater,UPDATE_INTERVAL_MS,installRelease,updateResult} from "../dist/updater.js";
+import {createProxyResolver} from "../dist/release-proxy.js";
+import {Updater,UPDATE_INTERVAL_MS,UPDATE_RETRY_DELAYS_MS,installRelease,updateResult} from "../dist/updater.js";
 import {LOCAL_VERSION,LOCAL_SCHEMA_VERSION} from "../dist/version.js";
 import {Jobs} from "../dist/jobs.js";
 
@@ -216,6 +217,245 @@ test("release GET uses ETag, follows HTTPS redirects only, ignores failures and 
   assert.equal(await new ReleaseFeed(settings,async()=>{throw Error("timeout");}).refresh(),undefined);
 });
 
+test("proxy discovery respects environment precedence, NO_PROXY domains, IPs and ports",async()=>{
+  const env={HTTPS_PROXY:"first:80",https_proxy:"second:80",HTTP_PROXY:"third:80",http_proxy:"fourth:80"};
+  let probes=0;
+  const resolve=createProxyResolver(env,"win32",async()=>{probes++;return "";});
+  const route=async host=>(await resolve(new URL("https://"+host)))?.hostname;
+  for(const key of Object.keys(env)){
+    assert.equal(await route("example.org"),env[key].split(":")[0]);
+    if(key!=="http_proxy")delete env[key];
+  }
+  env.NO_PROXY=".example.com,other.net:443,192.0.2.5,[::1]:8443";
+  for(const name of ["example.com","A.example.com","sub.other.net","192.0.2.5","[::1]:8443"])assert.equal(await route(name),undefined);
+  for(const name of ["notexample.com","other.net:8443","192.0.2.51","[::1]"])assert.equal(await route(name),"fourth");
+  delete env.NO_PROXY;
+  env.no_proxy="*";
+  assert.equal(await route("example.org"),undefined);
+  assert.equal(probes,0);
+});
+
+test("system proxies parse Windows overrides and macOS exceptions and cache results for 60 seconds",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:1});
+  const url=new URL("https://example.org/");
+  let calls=0;
+  const windows=createProxyResolver({},"win32",async()=>{
+    calls++;
+    if(calls===2)throw Error("probe failed");
+    return " ProxyEnable    REG_DWORD    0x1\r\n ProxyServer    REG_SZ    http=web:80;https=secure:3128\r\n ProxyOverride    REG_SZ    <local>;*.lan;node-*.org:8443\r\n";
+  });
+  assert.equal((await windows(url)).host,"secure:3128");
+  for(const host of ["localbox","app.lan","node-a.org:8443"])assert.equal(await windows(new URL("https://"+host)),undefined);
+  t.mock.timers.tick(59999);
+  assert.equal((await windows(url)).host,"secure:3128");
+  assert.equal(calls,1);
+  t.mock.timers.tick(1);
+  assert.equal(await windows(url),undefined);
+  assert.equal(await windows(url),undefined);
+  assert.equal(calls,2);
+  const single=createProxyResolver({},"win32",async()=>"ProxyEnable REG_DWORD 1\nProxyServer REG_SZ localhost:7891");
+  assert.equal((await single(url)).host,"localhost:7891");
+  for(const enabled of [0,1]){
+    const mac=createProxyResolver({},"darwin",async()=>"HTTPEnable : 1\nHTTPProxy : web\nHTTPPort : 3128\nHTTPSEnable : "+enabled+
+      "\nHTTPSProxy : secure\nHTTPSPort : 8080\nExceptionsList : <array> {\n 0 : *.lan\n 1 : localhost\n}");
+    assert.equal((await mac(url)).host,enabled?"secure:8080":"web:3128");
+    assert.equal(await mac(new URL("https://box.lan")),undefined);
+  }
+});
+
+test("proxy fallback restarts at the original URL with a fresh deadline and sanitized diagnostics",async t=>{
+  const proxy=new URL("http://privateUser:secretPass@proxy.invalid:8080");
+  const logs=[];
+  t.mock.method(console,"warn",(...args)=>logs.push(args.join(" ")));
+  const timeout=AbortSignal.timeout.bind(AbortSignal);
+  const deadlines=[];
+  t.mock.method(AbortSignal,"timeout",ms=>{deadlines.push(ms);return timeout(ms);});
+  for(const [expected,fail] of [
+    ["ECONNREFUSED",()=>{throw Object.assign(Error(proxy.href),{code:"ECONNREFUSED"});}],
+    ["timeout",()=>{throw new DOMException(proxy.href,"TimeoutError");}],
+    ["HTTP 502",()=>new Response(null,{status:502})],
+    ["invalid_manifest",()=>Response.json({tag:"oops"})],
+    ["manifest_too_large",()=>new Response(" ".repeat(65537))],
+    ["invalid_redirect",()=>new Response(null,{status:302,headers:{location:"http://example.org"}})]
+  ]){
+    const requests=[];
+    const feed=new ReleaseFeed(settings,async(url,{signal},via)=>{
+      requests.push([url.href,via,signal]);
+      if(!via)return Response.json(release);
+      return requests.length===1?new Response(null,{status:302,headers:{location:"https://cdn.invalid/file"}}):fail();
+    },()=>proxy);
+    assert.deepEqual(await feed.refresh(),release);
+    assert.deepEqual(requests.map(([url,via])=>[url,via]),[[settings.url,proxy],["https://cdn.invalid/file",proxy],[settings.url,undefined]]);
+    assert.equal(requests[0][2],requests[1][2]);
+    assert.notEqual(requests[1][2],requests[2][2]);
+    assert.ok(logs.at(-1).includes("proxy: "+expected));
+  }
+  assert.deepEqual(deadlines,Array(12).fill(15_000));
+  assert.doesNotMatch(logs.join(" "),/privateUser|secretPass|proxy\.invalid/);
+});
+
+test("direct and bypass routes never duplicate a request; redirect exceptions and the hop cap apply",async t=>{
+  const logs=[];
+  t.mock.method(console,"warn",msg=>logs.push(msg));
+  for(const env of [{},{HTTPS_PROXY:"proxy:80",NO_PROXY:"github.com"}]){
+    const routes=[];
+    const feed=new ReleaseFeed(settings,async(_,init,proxy)=>{routes.push(proxy);return new Response(null,{status:503});},
+      createProxyResolver(env,"linux"));
+    assert.equal(await feed.refresh(),undefined);
+    assert.deepEqual(routes,[undefined]);
+    assert.match(logs.at(-1),/direct: HTTP 503/);
+  }
+  const routes=[];
+  const feed=new ReleaseFeed(settings,async(url,init,proxy)=>{
+    routes.push(proxy?.hostname);
+    return url.hostname==="github.com"?new Response(null,{status:302,headers:{location:"https://cdn.invalid"}}):Response.json(release);
+  },createProxyResolver({HTTPS_PROXY:"proxy:80",no_proxy:"cdn.invalid"},"linux"));
+  assert.deepEqual(await feed.refresh(),release);
+  assert.deepEqual(routes,["proxy",undefined]);
+  let calls=0;
+  const loop=new ReleaseFeed(settings,async()=>{calls++;return new Response(null,{status:302,headers:{location:"/again"}});});
+  assert.equal(await loop.refresh(),undefined);
+  assert.equal(calls,6);
+});
+
+test("native CONNECT sends proxy auth only to the proxy and rejects a failed tunnel",async t=>{
+  const server=createServer();
+  let connect;
+  server.on("connect",(req,socket)=>{
+    connect=[req.url,req.headers["proxy-authorization"],req.headers.authorization];
+    socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  t.after(()=>server.close());
+  const host="127.0.0.1:"+server.address().port,logs=[];
+  t.mock.method(console,"warn",msg=>logs.push(msg));
+  const feed=new ReleaseFeed({...settings,url:"https://"+host+"/file"},undefined,()=>new URL("http://proxyUser:p%40ss@"+host));
+  assert.equal(await feed.refresh(),undefined);
+  assert.deepEqual(connect,[host,"Basic "+Buffer.from("proxyUser:p@ss").toString("base64"),undefined]);
+  assert.match(logs[0],/proxy: CONNECT HTTP 502/);
+  assert.match(logs[1],/direct:/);
+  assert.doesNotMatch(logs.join(" "),/proxyUser|p@ss|p%40ss|Basic/);
+});
+
+function probeClock(t){
+  t.mock.timers.enable({apis:["Date","setTimeout","setInterval"],now:1000});
+  const logs=[];
+  t.mock.method(console,"warn",msg=>logs.push(msg));
+  return {logs,advance:async ms=>{t.mock.timers.tick(ms);await tick();}};
+}
+
+test("second round success cancels retries and schedules exactly one idle update",async t=>{
+  const {advance,logs}=probeClock(t);
+  assert.deepEqual(UPDATE_RETRY_DELAYS_MS,[30_000,30_000,300_000]);
+  const calls=[];
+  let installs=0;
+  const feed=new ReleaseFeed(settings,async(_,init,via)=>{
+    calls.push(via?.hostname??"direct");
+    return calls.length<=2?new Response(null,{status:502}):Response.json(release);
+  },()=>new URL("http://proxy"));
+  const updater=new Updater(feed);
+  t.after(()=>updater.stop());
+  const jobs={idle:()=>true,restartBridge:async()=>{installs++;return {status:"up_to_date"};}};
+  updater.start(jobs,{});
+  updater.start(jobs,{});
+  await tick();
+  assert.deepEqual(calls,["proxy","direct"]);
+  assert.match(logs.at(-1),/round 1.*30000 ms/);
+  assert.deepEqual(updater.notices(),[]);
+  await advance(29_999);
+  assert.equal(calls.length,2);
+  await advance(1);
+  assert.deepEqual(calls,["proxy","direct","proxy"]);
+  assert.equal(installs,1);
+  await advance(600_000);
+  assert.equal(calls.length,3);
+  assert.equal(installs,1);
+});
+
+test("four failed rounds stop, notices cool down, and a missing manifest triggers one nonblocking pull",async t=>{
+  const {advance,logs}=probeClock(t);
+  const gate=Promise.withResolvers(),times=[];
+  const feed=new ReleaseFeed({...settings,auto:false},async()=>{
+    times.push(Date.now()-1000);
+    if(times.length===5)return gate.promise;
+    throw Error("offline");
+  });
+  const updater=new Updater(feed);
+  t.after(()=>updater.stop());
+  updater.start({},{});
+  await tick();
+  for(const delay of [30_000,30_000,300_000]){
+    assert.deepEqual(updater.notices(),[]);
+    await advance(delay);
+  }
+  assert.deepEqual(times,[0,30_000,60_000,360_000]);
+  assert.match(logs.at(-1),/round 4.*cancelling/);
+  assert.deepEqual(updater.notices(),[]);
+  await advance(299_999);
+  assert.deepEqual(updater.notices(),[]);
+  await advance(1);
+  assert.equal(times.length,4);
+  assert.deepEqual(updater.notices(),[]);
+  assert.deepEqual(updater.notices(),[]);
+  await tick();
+  assert.equal(times.length,5);
+  const active=feed.refresh();
+  assert.equal(active,feed.refresh());
+  await advance(300_000);
+  updater.notices();
+  await tick();
+  assert.equal(times.length,5);
+  gate.resolve(Response.json(release));
+  await active;
+  await tick();
+  assert.equal(updater.notices()[0].message,simple);
+  await advance(300_000);
+  assert.equal(times.length,5);
+});
+
+test("stop clears periodic, retry and idle timers and prevents late work",async t=>{
+  const {advance}=probeClock(t);
+  let probes=0,idleChecks=0;
+  const gate=Promise.withResolvers();
+  const updaters=["retry","idle","pending"].map(kind=>{
+    const updater=new Updater(new ReleaseFeed(settings,async()=>{
+      probes++;
+      if(kind==="pending")return gate.promise;
+      if(kind==="retry")throw Error();
+      return Response.json(release);
+    }));
+    updater.start({idle:()=>{idleChecks++;return false;}},{});
+    return updater;
+  });
+  await tick();
+  assert.equal(idleChecks,1);
+  for(const updater of updaters){updater.stop();updater.notices();}
+  gate.resolve(Response.json(release));
+  await tick();
+  await advance(UPDATE_INTERVAL_MS*2);
+  assert.equal(probes,3);
+  assert.equal(idleChecks,1);
+});
+
+test("periodic probing resumes after an exhausted queue; disabled notices never trigger a pull",async t=>{
+  const {advance}=probeClock(t);
+  let calls=0;
+  const get=async()=>{calls++;throw Error("offline");};
+  const disabled=new Updater(new ReleaseFeed({...settings,notify:false,auto:false},get));
+  disabled.notices();
+  disabled.start({},{});
+  const updater=new Updater(new ReleaseFeed(settings,get));
+  t.after(()=>updater.stop());
+  updater.start({},{});
+  await tick();
+  for(const delay of [30_000,30_000,300_000])await advance(delay);
+  await advance(UPDATE_INTERVAL_MS-360_001);
+  assert.equal(calls,4);
+  await advance(1);
+  assert.equal(calls,5);
+});
+
 test("all four switch combinations separate network checks, notices, and automatic updates",async t=>{
   assert.equal(settings.auto,true);
   assert.equal(settings.notify,true);
@@ -379,7 +619,7 @@ for(const stage of ["install","build","preflight"]){
   });
 }
 
-test("codex_start reports effective profiles and cached notices without warnings or network access",async t=>{
+test("codex_start reports effective profiles and cached notices without waiting for a missing manifest",async t=>{
   const {fixture,projectRoot}=await profileFixture(t);
   const original=process.cwd();
   fs.writeFileSync(path.join(projectRoot,"app-server"),`
@@ -392,14 +632,20 @@ test("codex_start reports effective profiles and cached notices without warnings
       console.log(JSON.stringify({id,result}));
     });`);
   const {createStart}=await fixture("start");
-  const updater=new Updater(getFeed({...release,requiresMigration:true}));
+  const gate=Promise.withResolvers();
+  let calls=0;
+  const updater=new Updater(new ReleaseFeed(settings,async()=>{calls++;return gate.promise;}));
+  t.after(()=>updater.stop());
   const start=createStart(process.execPath,updater.notices);
   process.chdir(projectRoot);
   try{
     const before=await start({});
     assert.ok(!("notices" in before));
-    await updater.feed.refresh();
+    assert.equal(calls,1);
+    gate.resolve(Response.json({...release,requiresMigration:true}));
+    await tick();
     const result=await start({});
+    assert.equal(calls,1);
     assert.deepEqual(result.warnings,[]);
     assert.deepEqual(result.notices,[{code:"UPDATE_REQUIRES_CONFIRMATION",message:sync}]);
     assert.deepEqual(Object.keys(result.profiles),Object.keys(defaults));

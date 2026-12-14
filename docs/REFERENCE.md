@@ -52,7 +52,9 @@
 
 #### Release 更新
 
-`.env` 中的 `UPDATE_NOTIFY_ENABLED=true` 与 `AUTO_UPDATE_ENABLED=true` 分别控制更新提醒和自动更新。省略时均开启，只有 `false`、`0`、`no`、`off`（忽略大小写）会关闭对应功能。两者均关闭后不访问远端。开启任一项时，桥接就绪后异步检查一次，此后每 6 小时检查一次 [GitHub 最新 Release 的 release-manifest.json](https://github.com/pernalin9/codex-remote-mcp/releases/latest/download/release-manifest.json)。可信的 HTTPS 镜像可通过 `UPDATE_MANIFEST_URL` 指定。检查总超时为 15 秒，支持 ETag。
+`.env` 中的 `UPDATE_NOTIFY_ENABLED=true` 与 `AUTO_UPDATE_ENABLED=true` 分别控制更新提醒和自动更新。省略时均开启，只有 `false`、`0`、`no`、`off`（忽略大小写）会关闭对应功能。两者均关闭后不访问远端。开启任一项时，桥接就绪后异步检查一次，此后每 6 小时检查一次 [GitHub 最新 Release 的 release-manifest.json](https://github.com/pernalin9/codex-remote-mcp/releases/latest/download/release-manifest.json)。可信的 HTTPS 镜像可通过 `UPDATE_MANIFEST_URL` 指定。支持 ETag。优先使用环境变量代理，其次使用 Windows 或 macOS 系统代理，遵循绕过名单。代理失败立即直连，每条链路限时 15 秒；无代理时只直连一次。
+
+每轮失败后依次等待 30 秒、30 秒、5 分钟，第四轮仍失败则结束本次探测。没有缓存清单时，`codex_start` 可在后台补拉，已有探测或重试时不重复发起，补拉及整轮失败后冷却 5 分钟。日志仅记录通道、脱敏错误摘要、轮次和重试安排。
 
 当新版本的 `schemaVersion` 不高于本地且 `requiresMigration=false` 时，自动更新会等到任务和写操作结束。工具参数变化、迁移、关闭自动更新或本地条件阻止更新时，开启提醒的用户会在 `codex_start.notices` 收到消息。回复「更新」会调用 `codex_restart_server(scope="update")`。默认繁忙时返回 `busy`，`force=true` 会中止在途任务。结果含 `status`、`from_version`、`to_version`、`requires_schema_sync` 与 `message`。若需同步，在 Gemini 页面打开左下角 **[设置] - [Developer Mode] - [Sync schema]**。
 

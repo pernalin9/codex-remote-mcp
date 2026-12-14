@@ -192,7 +192,7 @@ export function createGetProject(executable:string) {
   };
 }
 export type ProjectTool = ReturnType<typeof createGetProject>;
-export function createStart(executable:string,notices:()=>{code:string;message:string}[]=()=>[]) {
+export function createStart(executable:string,readNotices:()=>{code:string;message:string}[]=()=>[]) {
   return async (input:StartInput,signal?:AbortSignal) => {
     const catalog=projectCatalog();
     const {projects,byName,warning}=catalog;
@@ -200,7 +200,8 @@ export function createStart(executable:string,notices:()=>{code:string;message:s
     const selected = input.repo === undefined ? undefined : byName.get(repoLabel(input.repo));
     if (input.repo !== undefined && !selected && !projectless) throw new Error("UNKNOWN_REPO");
     const mode:RuleMode = input.mode ?? "chat";
-    const config=profiles(),pending=notices();
+    // Snapshot cached notices; a missing manifest is fetched in the background.
+    const config=profiles(),pending=readNotices();
     let models:Awaited<ReturnType<typeof modelCatalog>>=[];
     const result = {
       ...(pending.length ? {notices:pending} : {}),

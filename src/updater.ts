@@ -9,6 +9,7 @@ import {projectRoot,updateSettings} from "./runtime.js";
 import {LOCAL_VERSION} from "./version.js";
 
 export const UPDATE_INTERVAL_MS=6*60*60*1000;
+export const UPDATE_RETRY_DELAYS_MS=[30_000,30_000,300_000] as const;
 const run=promisify(execFile);
 const install=["install","--no-audit","--no-fund"];
 const build=["run","build"];
@@ -90,35 +91,73 @@ export async function installRelease(feed:ReleaseFeed,preflight:()=>Promise<void
 export class Updater {
   private timer?:NodeJS.Timeout;
   private retry?:NodeJS.Timeout;
+  private idleRetry?:NodeJS.Timeout;
+  private checking=false;
+  private nextPull=0;
+  private onRelease?:()=>void;
   private failed?:{version:string;until:number};
   private stopped=false;
   constructor(readonly feed=new ReleaseFeed(updateSettings()),private installUpdate=installRelease){}
-  notices=()=>releaseNotices(this.feed.settings,this.feed.latest,
-    !!this.failed && this.failed.version===this.feed.latest?.version);
+
+  private get enabled(){
+    return !this.stopped && (this.feed.settings.notify || this.feed.settings.auto);
+  }
+
+  notices=()=>{
+    const latest=this.feed.latest;
+    if(this.enabled && !latest && !this.checking && Date.now()>=this.nextPull){
+      this.nextPull=Date.now()+5*60_000;
+      queueMicrotask(()=>this.check());
+    }
+    return releaseNotices(this.feed.settings,latest,!!this.failed && this.failed.version===latest?.version);
+  };
 
   start(jobs:Jobs,ops:BridgeRestartOps){
-    if(!this.feed.settings.auto && !this.feed.settings.notify)return;
-    const check=async()=>{
-      const release=await this.feed.refresh();
-      if(release && !this.stopped)this.schedule(jobs,ops);
-    };
-    void check();
-    this.timer=setInterval(check,UPDATE_INTERVAL_MS);
+    if(!this.enabled || this.timer)return;
+    this.onRelease=()=>this.schedule(jobs,ops);
+    this.check();
+    this.timer=setInterval(()=>this.check(),UPDATE_INTERVAL_MS);
     this.timer.unref();
   }
+
+  private check(){
+    if(!this.enabled || this.checking)return;
+    this.checking=true;
+    void this.round(0);
+  }
+
+  private async round(index:number){
+    const release=await this.feed.refresh().catch(()=>undefined);
+    if(this.stopped)return;
+    const delay=UPDATE_RETRY_DELAYS_MS[index];
+    if(!release && delay!==undefined){
+      console.warn("Release probe round "+(index+1)+" failed; retry in "+delay+" ms.");
+      this.retry=setTimeout(()=>{this.retry=undefined;void this.round(index+1);},delay);
+      this.retry.unref();
+      return;
+    }
+    this.checking=false;
+    if(release)this.onRelease?.();
+    else{
+      this.nextPull=Date.now()+5*60_000;
+      console.warn("Release probe round "+(index+1)+" failed; cancelling this probe.");
+    }
+  }
+
   stop(){
     this.stopped=true;
     clearInterval(this.timer);
     clearTimeout(this.retry);
+    clearTimeout(this.idleRetry);
   }
   private schedule(jobs:Jobs,ops:BridgeRestartOps) {
-    clearTimeout(this.retry);
+    clearTimeout(this.idleRetry);
     const m=this.feed.latest;
     if(this.stopped || !this.feed.settings.auto || !m || !newer(m) || needsConfirmation(m))return;
     if(this.failed?.version===m.version && Date.now()<this.failed.until)return;
     if(!jobs.idle()){
-      this.retry=setTimeout(()=>this.schedule(jobs,ops),30_000);
-      this.retry.unref();
+      this.idleRetry=setTimeout(()=>this.schedule(jobs,ops),30_000);
+      this.idleRetry.unref();
       return;
     }
     const failed=()=>{
