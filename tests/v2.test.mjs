@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import {LOCAL_VERSION,LOCAL_SCHEMA_VERSION} from "../dist/version.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { attachments, listFiles, readFile, resolveLocalImages, writeFile } from "../dist/file-ops.js";
@@ -1328,7 +1329,7 @@ test("MCP update scope rejects busy work, drains on force and returns version me
   const updater=new Updater(undefined,async(_,preflight)=>{
     installs++;
     await preflight();
-    return updateResult("restarting","fixture",{version:"0.8.0",schemaVersion:3});
+    return updateResult("restarting","fixture",{version:"0.8.0",schemaVersion:LOCAL_SCHEMA_VERSION + 1});
   });
   const review=async(_,signal)=>new Promise((_,reject)=>{
     signal.addEventListener("abort",()=>reject(Error("APP_SERVER_CANCELLED")));
@@ -1344,7 +1345,7 @@ test("MCP update scope rejects busy work, drains on force and returns version me
   assert.equal(busy.status,"busy");
   assert.deepEqual(busy.job_ids,[job.job_id]);
   assert.equal(installs,0);
-  assert.deepEqual(await update(true),{status:"restarting",scope:"update",from_version:"0.7.0",
+  assert.deepEqual(await update(true),{status:"restarting",scope:"update",from_version:LOCAL_VERSION,
     to_version:"0.8.0",requires_schema_sync:true,message:"fixture"});
   await eventually(()=>launches===1);
   assert.equal(installs,1);

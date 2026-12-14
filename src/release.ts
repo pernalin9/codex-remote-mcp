@@ -51,7 +51,7 @@ export class ReleaseFeed {
     if(!this.settings.notify && !this.settings.auto)return;
     try{
       let url=new URL(this.settings.url);
-      const signal=AbortSignal.timeout(5000);
+      const signal=AbortSignal.timeout(15_000);
       const headers:Record<string,string>=this.etag?{"If-None-Match":this.etag}:{};
       // GitHub release attachments redirect to an asset host. Reject HTTPS downgrades.
       for(let hop=0;hop<=5;hop++){

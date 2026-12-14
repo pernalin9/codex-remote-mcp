@@ -1,5 +1,6 @@
 import {threadManagement} from "../dist/thread-management.js";
 import test from "node:test";
+import {LOCAL_VERSION} from "../dist/version.js";
 import * as desktop from "./desktop-fixture.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -104,7 +105,7 @@ test("M0 OAuth discovery, Google callbacks, client authentication, revocation an
     const {tokens,tokenCall,revoke} = await link(origin,app.locals.issueApprovalCode,method);
     const init=await rpc(origin,tokens.access_token,"initialize",{protocolVersion:"2025-11-25",capabilities:{},clientInfo:{name:"probe",version:"1"}});
     assert.equal(init.protocolVersion,"2025-11-25");
-    assert.equal(init.serverInfo.version,"0.7.0");
+    assert.equal(init.serverInfo.version,LOCAL_VERSION);
     assert.ok(init.instructions.includes("codex_start") && !init.instructions.includes("[Codex]"));
     assert.equal(init.serverInfo.icons[0].src,issuer+"/codex-remote.png");
     const image=await fetch(origin+"/codex-remote.png");
