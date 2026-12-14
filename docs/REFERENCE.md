@@ -79,7 +79,7 @@
 ## 四、文件与多模态边界
 
 - **多模态展示与双向流转（v0.6.0+）**：远程模式提供 `repo_preview`（生成 12 位短码持久动态预览页 `/v/:id` 与 Range 原始流 `/f/:id/:idx`，支持图片缩放/双图对比、内置 `pdfjs-dist` PDF 渲染、音视频播放、CSV/Markdown 预览、Office 下载卡与文件缺失占位降级）及 `repo_upload_url`（15 分钟一次性预授权 `PUT` / 单文件 `multipart` 回传通道，默认落 `.ai-handoff/uploads/`，显式路径默认 `overwrite=false` 并拦截可执行后缀）。Codex 回复中声明 `[[PREVIEW_FILE: relative/path | 说明]]` 会随任务结果自动生成预览。
-- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 8 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具。
+- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 8 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具。若仅本地使用而不配置公网域名，`.env` 中 `PUBLIC_BASE_URL` 可填占位值 `https://local.invalid` 以通过启动校验。
 - **本地纯文本读取**：`repo_read_file` 仅读取纯文本（支持 UTF-8 与 UTF-16 BOM，自动拦截二进制/PDF 防止乱码灌上下文）；仓库内图片可通过 `local_images` 参数交由 Codex 本地识图。
 - **目录浏览与续读**：`repo_list_files` 按层返回目录项，支持普通文件硬链接及 `Samples~` 等名称。`repo_read_file` 的 `truncated` 表示达到字符、响应字节或搜索命中上限。`has_more=true` 时可将 `next_start_line` 作为下一次的 `start_line`。按行读取尽量返回完整行，单行超出一页容量时只返回该行开头，游标指向下一行。
 - **目录筛选**：默认跳过 `node_modules`、`dist`、`build`、`out`、`target`、`.next`、`coverage`、`__pycache__`、`generated`。用 `subdir="src/generated"` 可显式进入生成目录，`node_modules` 和敏感路径始终禁止列举。`exclude` 最多 20 项，按名称或仓库相对路径前缀排除，例如 `["vendor", "src/legacy/"]`。以上匹配均忽略大小写。
