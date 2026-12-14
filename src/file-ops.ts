@@ -316,10 +316,20 @@ export function writeFile(root:string,filename:string,input:string|WriteOptions,
   const tmp=path.join(dir,randomUUID()+".tmp");
   const fd=fs.openSync(tmp,"wx");
   try{
-    try{fs.writeFileSync(fd,data);}finally{fs.closeSync(fd);}
+    try{
+      fs.writeFileSync(fd,data);
+      // On Windows, closing while the temporary name still exists can leave
+      // the hard-linked destination unreplaceable (EPERM on the next rename).
+      if(!overwrite){
+        fs.linkSync(tmp,dest);
+        fs.unlinkSync(tmp);
+      }
+    }finally{fs.closeSync(fd);}
     if(overwrite)fs.renameSync(tmp,dest);
-    else fs.linkSync(tmp,dest);
-  }finally{if(fs.existsSync(tmp))fs.unlinkSync(tmp);}
+  }catch(error){
+    if(fs.existsSync(tmp))fs.unlinkSync(tmp);
+    throw error;
+  }
   return {written_path,size_bytes:data.length,sha256:hash(data)};
 }
 export function attachments(root:string,text:string){

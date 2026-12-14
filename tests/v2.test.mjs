@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import * as fs from "node:fs";
+import nativeFs, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -373,6 +374,47 @@ test("response fallback preserves file pagination and remains bounded",()=>{
     shared_preview:{large:"x".repeat(126*1024)}});
   assert.ok(Buffer.byteLength(JSON.stringify(response))<=126*1024);
   assert.deepEqual(JSON.parse(response.content[0].text),{...pagination,truncated:true,error:"response_budget_exceeded"});
+});
+
+test("exclusive handoff publication links the open draft and cleans up after a competing create",t=>{
+  const root=fs.realpathSync.native(fixture(t).home);
+  const dir=path.join(root,".ai-handoff");
+  const {writeFileSync,linkSync,unlinkSync}=fs;
+  let draftFd,publishedTemp,links=0;
+  t.mock.method(nativeFs,"writeFileSync",(file,...args)=>{
+    if(typeof file==="number")draftFd=file;
+    return writeFileSync(file,...args);
+  });
+  t.mock.method(nativeFs,"linkSync",(tmp,dest)=>{
+    assert.equal(fs.readFileSync(tmp,"utf8"),"draft");
+    if(++links===2)writeFileSync(dest,"other",{flag:"wx"});
+    linkSync(tmp,dest);
+    publishedTemp=tmp;
+  });
+  t.mock.method(nativeFs,"unlinkSync",tmp=>{
+    // The writer must stay open through removal of the published temp name.
+    if(tmp===publishedTemp){
+      assert.equal(fs.fstatSync(draftFd,{bigint:true}).ino,fs.statSync(tmp,{bigint:true}).ino);
+      publishedTemp=undefined;
+    }
+    unlinkSync(tmp);
+  });
+  try{
+    syncBuiltinESMExports();
+    const create=name=>writeFile(root,name,{content:"draft",overwrite:false});
+    const saved=create("draft.md");
+    assert.equal(publishedTemp,undefined);
+    assert.throws(()=>fs.fstatSync(draftFd),{code:"EBADF"});
+    assert.equal(writeFile(root,"draft.md",{content:"updated",expected_sha256:saved.sha256}).size_bytes,7);
+    assert.throws(()=>create("race.md"),{code:"EEXIST"});
+    assert.throws(()=>fs.fstatSync(draftFd),{code:"EBADF"});
+    assert.equal(links,2);
+    assert.equal(fs.readFileSync(path.join(dir,"race.md"),"utf8"),"other");
+    assert.deepEqual(fs.readdirSync(dir).sort(),["draft.md","race.md"]);
+  }finally{
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test("handoff writes validate paths, versions and all edits before replacing a file",t=>{
@@ -835,7 +877,7 @@ test("MCP handoff writes serialize on a busy project while upload remains locked
     const results=await Promise.all(["left","right"].map((new_text,i)=>call("repo_write_file",{
       repo:i?"alias":"Target",filename,expected_sha256:saved.sha256,edits:[{old_text:"draft",new_text}]
     })));
-    assert.equal(results.filter(r=>r.written_path===saved.written_path).length,1);
+    assert.equal(results.filter(r=>r.written_path===saved.written_path).length,1,JSON.stringify(results));
     assert.deepEqual(results.find(r=>r.error),{error:"sha256_mismatch"});
     const disk=fs.readFileSync(path.join(f.target,saved.written_path),"utf8");
     assert.equal(createHash("sha256").update(disk).digest("hex"),results.find(r=>r.written_path).sha256);
