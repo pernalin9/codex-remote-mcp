@@ -92,14 +92,15 @@ function outlineTurn(turn:Turn){
 }
 
 const pageChars=10000;
-function historyPage(turns:Turn[],offset:number){
+async function historyPage(turns:AsyncIterable<Turn>|Turn[],offset:number){
   const messages:{turn_id:string;turn_status:string;role:string;text:string}[]=[];
   let position=0, end=offset, pageFull=false;
-  for(const turn of turns) {
+  for await(const turn of turns) {
     for(const item of messagesIn(turn)) {
       const body=messageText(item), begin=Math.max(0,offset-position);
       position+=body.length;
-      if(pageFull || begin>=body.length)continue;
+      if(begin>=body.length)continue;
+      if(pageFull)return {messages,next_offset:end};
       const remaining=pageChars-(end-offset);
       if(messages.length && body.length-begin>remaining){pageFull=true;continue;}
       const chunk=body.slice(begin,begin+remaining);
@@ -150,12 +151,9 @@ export function createGetProject(executable:string) {
     const cwd=projectless ? process.cwd() : await resolveProjectPath(repo);
     if (thread_id) {
       return withAppServer(executable,cwd,signal,30000,async rpc=>{
-        const read=(includeTurns:boolean)=>rpc.request<ThreadReadResponse>("thread/read",{threadId:thread_id,includeTurns});
-        const check=(record:ThreadReadResponse)=>{
-          if (!(projectless ? isProjectlessDirectory(record.thread.cwd) : exposedDirectory(record.thread.cwd,cwd))) throw new Error("THREAD_PROJECT_MISMATCH");
-        };
-        const metadata=await read(false);
-        check(metadata);
+        const metadata=await rpc.request<ThreadReadResponse>("thread/read",{threadId:thread_id,includeTurns:false});
+        const root=metadata.thread.cwd;
+        if (!(projectless ? isProjectlessDirectory(root) : exposedDirectory(root,cwd))) throw new Error("THREAD_PROJECT_MISMATCH");
         const title=metadata.thread.name?.slice(0,512)??null;
         if(view==="outline"){
           const page=await rpc.request<ThreadTurnsListResponse>("thread/turns/list",{
@@ -163,26 +161,31 @@ export function createGetProject(executable:string) {
           });
           return {name,thread_id,title,turns:page.data.map(outlineTurn),next_cursor:page.nextCursor};
         }
-        const fullHistory=async()=>{
-          const history=await read(true);
-          check(history);
-          return history.thread.turns;
-        };
-        let turns;
-        if (last_turns && !anchor_turn_id) {
-          const page=await rpc.request<ThreadTurnsListResponse>("thread/turns/list",{
-            threadId:thread_id,limit:last_turns,sortDirection:"desc",itemsView:"full"
-          });
-          turns=page.data.reverse();
-        } else {
-          turns=await fullHistory();
-          if (last_turns && anchor_turn_id) {
-            const end=turns.findIndex(turn=>turn.id===anchor_turn_id);
-            if (end<0) throw new Error("UNKNOWN_TURN");
-            turns=turns.slice(Math.max(0,end+1-last_turns),end+1);
-          }
+        // Stream full views oldest first. Only a bounded tail needs reversing.
+        async function* pages(){
+          let cursor:string|null=null;
+          const seen=new Set<string>();
+          do {
+            const page:ThreadTurnsListResponse=await rpc.request("thread/turns/list",{
+              threadId:thread_id,limit:anchor_turn_id ? 20 : last_turns??20,
+              sortDirection:last_turns?"desc":"asc",itemsView:"full",cursor
+            });
+            yield* page.data;
+            cursor=page.nextCursor;
+            if(cursor && seen.has(cursor))throw Error("INVALID_HISTORY_CURSOR");
+            if(cursor)seen.add(cursor);
+          } while(cursor);
         }
-        return {name,thread_id,title,anchor_turn_id:last_turns?turns.at(-1)?.id:undefined,...historyPage(turns,offset)};
+        if(!last_turns)return {name,thread_id,title,...await historyPage(pages(),offset)};
+        const window:Turn[]=[];
+        for await(const turn of pages()){
+          if(!window.length && anchor_turn_id && turn.id!==anchor_turn_id)continue;
+          window.push(turn);
+          if(window.length===last_turns)break;
+        }
+        if(anchor_turn_id && !window.length)throw new Error("UNKNOWN_TURN");
+        const anchor=window[0]?.id;
+        return {name,thread_id,title,anchor_turn_id:anchor,...await historyPage(window.reverse(),offset)};
       });
     }
     const warnings:string[]=[];

@@ -15,7 +15,7 @@
   - **常规续接**：普通文本续接默认自动走桌面队列兜底（建议带稳定 `idempotency_key`）。
   - **同仓繁忙**：`codex_execute` 返回 `REPO_BUSY`（含任务失败结果）时立即停止轮询。根据 `running_writers` 严格按以下模板向用户确认，不得改写或润色：`项目正在跑任务 A，可能存在冲突风险，要并发执行吗？` 将“任务 A”替换为在途任务的实际标题/摘要，多任务时并列列出。仅在用户明确同意后才带 `allow_parallel=true` 重调 `codex_execute`。若上次已有失败的 `job_id`，新请求须换用新的幂等键。
   - **同线程繁忙**：`THREAD_BUSY` 时用 `codex_get_result(thread_id=...)`（省略 `job_id`）核对原线程，`allow_parallel` 不能绕过同线程限制。收到 `CHECK_ORIGINAL_THREAD` 时核对原会话，勿重复投递。
-  - **未投递或推翻旧方案分叉（`QUEUE_NOT_SUBMITTED` / 外部写锁 / 主线偏题或废弃方案）**：从合适已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_thread(action="fork", repo, thread_id, last_turn_id, title)`），并在首条消息补齐锚点后仍有效的约束。
+  - **分叉**：普通局部修正沿用原线程。仅当旧方案大段失效、干扰后续判断时才为清理上下文分叉。遇到 `QUEUE_NOT_SUBMITTED` 或外部写锁无法续接时，也可从合适的已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_thread(action="fork", repo, thread_id, last_turn_id, title)`），并在首条消息补齐锚点后仍有效的约束。
 
 ## 权限、档位与评审吸收
 
@@ -23,7 +23,8 @@
 - **档位选择**：定位事实用 `probe`；日常编码用 `coding` / `default`；常规评审用 `review`；复杂架构与深度排错用 `deep_review`。一次性独立调研用 `codex_review(ephemeral=true)`。
 - **评审吸收与标识**：
   - 凡在本轮回复前已调用 Codex 执行评审（含 `codex_review` 或 `review` / `deep_review` 档位评审），**必须在回答最开头注明 `[本回答已经与codex合作review]`**。
-  - 复杂方案调用评审时，在 prompt 中要求 Codex 按「1. 事实与硬阻断（`CLEAR` | `HAS_BLOCKERS` | `NEEDS_DECISION`，仅限数据损坏/崩溃/契约冲突等真风险）」「2. 技术与范围建议（异常态优先给前置过滤、幂等或静默对账方案，慎加持久化状态/锁/弹窗）」返回。代码事实以实证为准；上游对防御性建议行使**减法裁决**（能靠统一模型消解或属低频自愈边界的直接剔除，不转嫁用户）。确需拍板时暂停写入并置顶汇报：**独立维度拆为正交单题**，每题用白话标明**交互代价**（新增弹窗/状态/步骤）；凡衍生新状态或新弹窗的方案，必须并列给出「**推翻上游旧假设以换取统一极简模型**」的对比项（旧假设推翻后及时用 `codex_thread(action="fork", ...)` 剪枝废弃上下文）。
+  - 复杂评审先报事实与硬阻断（`CLEAR` | `HAS_BLOCKERS` | `NEEDS_DECISION`）及代码证据，再给最小可行改进。上游行使**减法裁决**，优先消解不必要的状态、锁和交互。
+  - 确有实质取舍需要用户拍板时，暂停相关写入，按独立维度拆为正交单题，标明每项的交互代价（新增弹窗、状态或步骤）。适合时评估推翻旧假设能否换取更简单的模型。
 
 ## 轮询与异常
 

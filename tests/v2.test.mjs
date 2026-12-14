@@ -93,6 +93,10 @@ function fakeAppServer() {
         reply({thread:{cwd:threadRoots?.[req.params.threadId]??target,id:req.params.threadId,name:"fixture",turns:req.params.includeTurns ? history : []}});
         break;
       case "thread/turns/list":
+        if(req.params.sortDirection==="asc"){
+          reply(req.params.cursor ? {data:[history[1]],nextCursor:null} : {data:[history[0]],nextCursor:"newer"});
+          break;
+        }
         reply(req.params.cursor ? {data:[history[0]],nextCursor:null}
           : {data:[history[1]],nextCursor:"older"});
         break;
@@ -119,6 +123,10 @@ function fakeAppServer() {
         status("item/completed",item);
         reply({turn:{id:turnId}});
         const finish = () => {
+          if(prompt.startsWith("test approvals")){
+            status("item/completed",agent("first","part","partial_answer"));
+            status("item/completed",{type:"commandExecution",id:"tool"});
+          }
           status("item/completed",agent("final text","final","final_answer"));
           report({method:"turn/completed",params:{threadId,turn:{id:turnId,status:"completed"}}});
         };
@@ -529,6 +537,7 @@ test("MCP applies approval policies by grant and preserves sandbox modes for new
       }});
       const result=JSON.parse(response.result.content[0].text);
       assert.equal(result.status,"completed",JSON.stringify(result));
+      assert.equal(result.final_response,"first\n\nfinal text");
       assert.equal(result.thread_id,ephemeral?null:threadId);
       const policy=rpc===owner?"on-request":"never";
       const reviewer=rpc===owner?"auto_review":undefined;
@@ -540,6 +549,7 @@ test("MCP applies approval policies by grant and preserves sandbox modes for new
     }
   }
   const requests=fs.readFileSync(f.log,"utf8").trim().split("\n").map(line=>JSON.parse(line));
+  assert.ok(requests.filter(r=>r.method==="thread/resume").every(r=>r.params.excludeTurns===true));
   assert.deepEqual(requests.filter(r=>["thread/start","thread/resume","turn/start"].includes(r.method))
     .map(r=>[r.method,r.params.approvalPolicy,r.params.approvalsReviewer,r.params.sandbox??r.params.sandboxPolicy.type,r.params.ephemeral]),expected);
 });
@@ -729,6 +739,13 @@ test("outline passes the app-server cursor and full history preserves the offset
   const second=await get({...args,view:"outline",limit:1,cursor:first.next_cursor});
   assert.equal(second.turns[0].turn_id,"old");
   assert.equal(second.next_cursor,null);
+  const full=await get(args);
+  assert.deepEqual(full.messages.slice(0,3).map(m=>m.turn_id),["old","old","new"]);
+  const old=await get({...args,last_turns:1,anchor_turn_id:"old"});
+  assert.deepEqual(old.messages.map(m=>m.text),["first","old response"]);
+  await assert.rejects(get({...args,last_turns:1,anchor_turn_id:"missing"}),/UNKNOWN_TURN/);
+  const requests=fs.readFileSync(f.log,"utf8").trim().split("\n").map(line=>JSON.parse(line));
+  assert.ok(requests.filter(r=>r.method==="thread/read").every(r=>!r.params.includeTurns));
   const pages=[];
   let offset=0,anchor;
   for(let n=0;n<5 && offset!==null;n++){

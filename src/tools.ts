@@ -23,6 +23,7 @@ function safe(fn:()=>unknown){
     reason:e instanceof BridgePreflightError?e.reason:undefined
   })}]}));
 }
+// Gemini 兼容措施：readOnlyHint=false 会逐次弹窗，“始终允许”有时失效。按轮计费使 MCP 实际难以使用，故保留现有标记。
 function annotations(title:string,readOnlyHint:boolean,destructiveHint=false,idempotentHint=readOnlyHint,openWorldHint=false){
   return {title,readOnlyHint,destructiveHint,idempotentHint,openWorldHint};
 }
@@ -128,7 +129,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       filter:str.optional().describe("路径子串，忽略大小写")
     },annotations:annotations("浏览项目目录",true)
   },a=>safe(async()=>listFiles(await resolveProjectPath(a.repo),a)));
-  server.registerTool("repo_read_file",{description:"按行读取或搜索单个文本文件。",inputSchema:{
+  server.registerTool("repo_read_file",{description:"按行读取或搜索单个文本文件，has_more 为 true 时用 next_start_line 续读。",inputSchema:{
     repo:repoName,
     relative_path:str.describe("项目相对路径"),
     start_line:z.number().int().positive().optional().describe("起始行，默认1"),

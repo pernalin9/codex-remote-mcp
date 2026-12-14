@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { RpcError, withAppServer, withTurnServer, type Rpc } from "./stdio.js";
 import { resolveModel,type Selection } from "./models.js";
-import { desktopQueue, turnText } from "./desktop-queue.js";
+import { type AnswerItem, answerText, desktopQueue, turnText } from "./desktop-queue.js";
 import { resolveProjectPath, exposedDirectory, directoryKey, fullAccessProjects, isProjectlessDirectory, isProjectlessRepo, projectlessThreadDirectory, diskPathKey } from "./projects.js";
 import { sandboxTempDirectory } from "./runtime.js";
 import { fileError, resolveLocalImages } from "./file-ops.js";
@@ -104,7 +104,8 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
   let threadId = input.thread_id, title = input.title;
   try { return await withTurnServer(executable,cwd,signal,30*60*1000,async rpc=>{
     const {request} = rpc;
-    let currentTurn:string|undefined, subscribed=false, finished=false, finalText="";
+    let currentTurn:string|undefined, subscribed=false, finished=false;
+    const answers=new Map<string,AnswerItem>();
     const done=Promise.withResolvers<TurnCompletedNotification>();
     let earlyNotices:ServerNotification[]|undefined;
     function handle(msg:ServerNotification){
@@ -125,7 +126,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
           progress.completedItemId=item.id;
           if(item.type==="agentMessage"){
             if(item.phase==="commentary")progress.note=Array.from(item.text.trim()).slice(0,200).join("");
-            else finalText=item.text;
+            else answers.set(item.id,item);
           }
         }
         input.activity?.(item.type,currentTurn,progress);
@@ -182,7 +183,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
       }
       input.claim?.(cwd,input.thread_id);
       const thread = input.thread_id
-        ? await request<ThreadStartResponse>("thread/resume",{...options,threadId:input.thread_id,cwd} satisfies ThreadResumeParams)
+        ? await request<ThreadStartResponse>("thread/resume",{...options,threadId:input.thread_id,cwd,excludeTurns:true} satisfies ThreadResumeParams)
         : await request<ThreadStartResponse>("thread/start",{...options,cwd,ephemeral:input.ephemeral??false} satisfies ThreadStartParams);
       threadId = thread.thread.id;
       subscribed = true;
@@ -231,6 +232,7 @@ async function review(executable: string, cwd: string, input: Review, signal?: A
         const code = typeof detail === "string" ? detail : (detail && Object.keys(detail)[0]) || turn.status;
         throw new ReviewError("CODEX_" + code,threadId);
       }
+      const finalText=answerText(answers.values());
       if (!finalText.trim()) throw new ReviewError("EMPTY_FINAL_RESPONSE",threadId);
       return {cwd,model_used:actualModel,thread_id:threadId,title,turn_id:currentTurn,final_response:finalText,truncated:false};
     } finally {

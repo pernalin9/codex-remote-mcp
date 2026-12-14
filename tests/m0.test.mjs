@@ -113,6 +113,7 @@ test("M0 OAuth discovery, Google callbacks, client authentication, revocation an
     assert.equal(Buffer.from(await image.arrayBuffer()).readUInt32BE(16),512);
     const tools = await rpc(origin,tokens.access_token,"tools/list",{});
     assert.deepEqual(tools.tools.map(t=>t.name).sort(),["codex_cancel_task","codex_execute","codex_get_project","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread","repo_list_files","repo_preview","repo_read_file","repo_upload_url","repo_write_file"]);
+    // Gemini 兼容措施：readOnlyHint=false 会逐次弹窗，“始终允许”有时失效。按轮计费使 MCP 实际难以使用，故保留现有标记。
     for (const tool of tools.tools) assert.equal(tool.annotations.readOnlyHint,tool.name!=="codex_thread",tool.name);
     const annotations=name=>tools.tools.find(t=>t.name===name).annotations;
     assert.equal(annotations("codex_thread").destructiveHint,false);

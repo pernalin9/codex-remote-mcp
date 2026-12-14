@@ -46,6 +46,16 @@ test("running polls send changed notes once and keep full submission and termina
   }
 });
 
+test("desktop queue keeps stable answer parts across tool calls",()=>{
+  const items=[
+    {type:"agentMessage",phase:"partial_answer",text:"first"},
+    {type:"commandExecution",id:"tool"},
+    {type:"agentMessage",phase:"commentary",text:"progress"},
+    {type:"agentMessage",phase:"final_answer",text:"last"}
+  ];
+  assert.equal(queuedTurnResult({status:"completed",items},{}).final_response,"first\n\nlast");
+});
+
 test("desktop history can temporarily report interrupted even after final text appears",()=>{
   const turn={id:"turn",status:"interrupted",completedAt:null,items:[{type:"agentMessage",text:"answer"}]};
   const delivery={thread_id:"thread",model:"model"};

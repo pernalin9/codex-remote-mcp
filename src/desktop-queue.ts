@@ -142,10 +142,21 @@ export async function latestQueuePermissions(file:string|null|undefined,threadId
 const page=(rpc:Rpc,threadId:string,limit:number,cursor:string|null=null)=>rpc.request<ThreadTurnsListResponse>("thread/turns/list",{
   threadId,limit,cursor,sortDirection:"desc",itemsView:"full"
 });
+export type AnswerItem=Extract<ThreadTurnsListResponse["data"][number]["items"][number],{type:"agentMessage"}>;
+export function answerText(items:Iterable<AnswerItem>){
+  const parts:string[]=[];
+  let legacy="";
+  for(const item of items){
+    if(item.phase==="partial_answer" || item.phase==="final_answer")parts.push(item.text);
+    else if(item.phase==null)legacy=item.text;
+  }
+  return parts.length ? parts.join("\n\n") : legacy;
+}
+
 export function queuedTurnResult(turn:ThreadTurnsListResponse["data"][number],d:Delivery){
   if(turn.status==="completed"){
-    const reply=turn.items.findLast(i=>i.type==="agentMessage" && i.phase!=="commentary");
-    if(reply?.type==="agentMessage" && reply.text.trim())return {thread_id:d.thread_id,turn_id:turn.id,final_response:reply.text,model_used:d.model,truncated:false};
+    const text=answerText(turn.items.filter(i=>i.type==="agentMessage"));
+    if(text.trim())return {thread_id:d.thread_id,turn_id:turn.id,final_response:text,model_used:d.model,truncated:false};
   }
   if(typeof turn.completedAt==="number" && (turn.status==="failed" || turn.status==="interrupted"))throw Error("QUEUE_TURN_"+turn.status.toUpperCase());
 }
