@@ -1,7 +1,7 @@
 {
-  "version": "0.7.1",
-  "tag": "v0.7.1",
+  "version": "0.7.2",
+  "tag": "v0.7.2",
   "schemaVersion": 3,
   "requiresMigration": false,
-  "summary": "收拢任务与线程工具、放宽等待上限并精简运行态轮询，放行模板读取与子目录附件兜底。"
+  "summary": "适配历史分页与多段回答合并，并精简协作规则（无需 Sync schema，支持自动更新）。"
 }

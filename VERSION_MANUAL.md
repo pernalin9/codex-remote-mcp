@@ -11,6 +11,9 @@
 
 ## 增量版本记录
 
+### v0.7.2
+- **升级动作**：从 v0.7.1 升级无需 Sync schema。开启自动更新后，桥接检测到新版本并处于空闲时将自动升级生效，无需确认。手动升级执行 `git pull` → `npm run build` → `npm run ctl -- restart`。
+
 ### v0.7.1
 - **升级动作**：工具收拢后 Schema 升至 3，收到更新提醒时需确认更新。手动升级执行 `git pull` → `npm run build` → `npm run ctl -- restart`。升级后在 Gemini 左下角点击 **[设置] - [Developer Mode] - [Sync schema]**，再调用 `codex_start(include_rules=true, mode=...)`。
 - **同步后核对**：远程 13 个工具、本地直连 8 个。私有规则如引用旧入口，将任务列表改为 `codex_get_result`（省略 `job_id`），分叉和改名改用 `codex_thread`，开场用 `codex_start`，项目、标题检索和历史查询用 `codex_get_project`。
