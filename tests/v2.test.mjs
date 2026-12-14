@@ -584,7 +584,7 @@ test("deployment examples use port 9088 and the five recommended profiles",()=>{
   assert.match(example("deploy/cloudflared-config.example.yml"),/^\s+service: http:\/\/127\.0\.0\.1:9088$/m);
   const profiles=JSON.parse(example("config/profiles.example.json"));
   assert.deepEqual(Object.fromEntries(Object.entries(profiles).map(([name,profile])=>[name,profile.reasoningEffort])),{
-    default:"high",coding:"high",probe:"medium",review:"high",deep_review:"high"
+    default:"medium",coding:"medium",probe:"medium",review:"high",deep_review:"xhigh"
   });
 });
 
