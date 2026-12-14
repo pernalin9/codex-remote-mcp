@@ -11,6 +11,10 @@
 
 ## 增量版本记录
 
+### v0.7.0
+- **升级动作**：`git pull` → `npm run build` → `npm run ctl -- restart` → 在 Gemini 页面打开左下角 **[设置] - [Developer Mode] - [Sync schema]**，再调用 `codex_start(include_rules=true, mode=...)`。
+- **老用户默认配置**：升级重启后若本地旧 `config/profiles.json` 覆盖了全部默认档位，桥接会自动将其备份为 `config/profiles.json.bak` 并回归自动演进的默认模型策略；同时默认自动开启 `UPDATE_NOTIFY_ENABLED=true` 与 `AUTO_UPDATE_ENABLED=true`（可在 `.env` 中分别禁用）。
+
 ### v0.6.2
 - **升级动作**：`git pull` → `npm run build` → 等在途任务结束后执行 `npm run ctl -- restart`（启动时自动迁移 SQLite）→ 在 Gemini 的 **Tool Schemas** 点击 **Sync schema**，确认 `codex_execute` 有 `allow_parallel`，再调用 `codex_start(include_rules=true, mode=...)` 刷新 `REPO_BUSY` 协作规则。
 

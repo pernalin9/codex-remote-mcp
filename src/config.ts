@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, renameSync, lstatSync } from "node:fs";
 import { z } from "zod";
 
 export function hotFile<T>(file: URL, parse: (input: string)=>T, maxBytes = 128 * 1024) {
@@ -60,7 +60,45 @@ export function readWorkflowRules(mode: RuleMode = "chat") {
 }
 
 export const rules = (mode: RuleMode = "chat") => readWorkflowRules(mode).text;
-const profile = z.object({model:z.string().min(1),reasoningEffort:z.enum(["low","medium","high","xhigh"])});
-export const profiles = hotFile(new URL("../config/profiles.json",import.meta.url),raw=>
-  z.record(profile).refine(entries=>entries.default && entries.coding).parse(JSON.parse(raw)));
+const builtin=["default","coding","probe","review","deep_review"];
+const candidate=z.object({
+  model:z.string().trim().min(1),reasoningEffort:z.enum(["low","medium","high","xhigh"])
+}).strict();
+const profile=candidate.extend({fallbacks:z.array(candidate).optional()});
+export type Profile=z.infer<typeof profile>;
+const profileName=z.string().min(1).refine(name=>name===name.trim() && name!=="__proto__");
+const defaults=hotFile(new URL("../config/profiles.default.json",import.meta.url),raw=>
+  z.record(profileName,profile).refine(entries=>builtin.every(name=>entries[name]?.fallbacks)).parse(JSON.parse(raw)));
+const overrideFile=new URL("../config/profiles.json",import.meta.url);
+const readOverrides=hotFile(overrideFile,raw=>z.record(profileName,profile.partial()).parse(JSON.parse(raw)));
+
+function overrides():Record<string,Partial<Profile>> {
+  try {return readOverrides();}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code==="ENOENT")return {};
+    throw error;
+  }
+}
+function mergeProfiles(local:ReturnType<typeof overrides>) {
+  const result={...defaults()};
+  for(const [name,fields] of Object.entries(local)){
+    result[name]=profile.parse({...result[name],...fields});
+  }
+  return result;
+}
+export const profiles=()=>mergeProfiles(overrides());
+
+// Only the production entry point runs the migration, after acquiring the instance lock.
+export function archiveLegacyFullProfiles() {
+  const local=overrides();
+  mergeProfiles(local);
+  if(!builtin.every(name=>local[name]?.model))return;
+  let backup=new URL("profiles.json.bak",overrideFile);
+  let stamp=Date.now();
+  while(lstatSync(backup,{throwIfNoEntry:false})){
+    backup=new URL(`profiles.json.${stamp++}.bak`,overrideFile);
+  }
+  renameSync(overrideFile,backup);
+  console.info("Archived legacy profiles as "+backup.pathname.split("/").at(-1));
+}
 

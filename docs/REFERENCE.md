@@ -18,7 +18,7 @@
 ## 二、配置文件与生效方式
 
 ### 1. 个性化配置文件
-- **`config/profiles.json`**（本地忽略）：定义 `default`、`coding`、`probe`、`review`、`deep_review` 五个语义档位。部署时由 Codex 基于账号真实 `model/list` 推荐组合，基准推荐支持代际自动替换。
+- **模型档位**：Git 追踪的 [config/profiles.default.json](../config/profiles.default.json) 提供 `default`、`coding`、`probe`、`review`、`deep_review` 五个档位。默认策略随版本演进。可选的 `config/profiles.json` 仅保存本地差异。
 - **`config/repos.json`**（本地忽略）：使用 `{"mode":"all","repos":{}}` 从 `CODEX_HOME`（默认 `~/.codex`）中最新编号的 Codex App SQLite 自动发现项目，包含 WAL 中的已提交增删。每个项目只取首个有效绝对根路径。同路径保留手动条目及其简称、备注，并吸纳尚未占用的 App 项目名。SQLite 不可用时仅使用手动条目，报告 `CODEX_PROJECTS_UNAVAILABLE`。
 - **访问与默认项目**：`allowlist` 仅使用 `repos` 中的手动条目，旧扁平格式也按白名单模式读取。`.env` 中的 `DEFAULT_REPO` 可指定名称或简称。未设置时优先在手动条目中选「通用」或第一项，无手动条目时才从自动发现列表选择。
 - **无项目会话**：`all` 模式可用 `repo: "无项目"`（或 `projectless`）查看最近会话和历史、续接、重命名或分叉。提供已有 `thread_id` 时也可省略 `repo` 续接。会话目录须为 `CODEX_HOME/config.toml` 中 `[desktop].projectlessWorkspaceRoot`（默认 `~/Documents/Codex`）的真实子目录。该入口不出现在仓库列表，不支持文件工具、新建会话或 `full_access`。只有能确认桌面权限仍符合隔离要求时才提交队列。
@@ -28,8 +28,38 @@
 - **`config/user-instructions.md`**（本地忽略）：个人自定义协作规则，可从 [config/user-instructions.example.md](../config/user-instructions.example.md) 复制并按需编辑。服务会在系统规则后自动拼接个人规则，合并上限为 10,000 字符。
 - **`ALLOW_FULL_ACCESS_REPOS`**（`.env` 可选项）：允许按需开启全权限执行的项目白名单，支持用英文或中文逗号分隔项目名或别名，空值禁用，`all` 模式不会自动授予全权限。续接任务按线程实际目录校验。
 
+#### 局部覆写模型档位
+
+例如只提高编码推理强度，同时为探查档位指定模型与候选顺序，可创建 `config/profiles.json` 并写入以下内容。
+
+```json
+{
+  "coding": { "reasoningEffort": "high" },
+  "probe": {
+    "model": "gpt-6.1-terra",
+    "fallbacks": [
+      { "model": "gpt-6.3-astra", "reasoningEffort": "medium" }
+    ]
+  }
+}
+```
+
+各档位逐字段继承，`fallbacks` 整组替换，空数组清除该档位的候选。自定义新档位须提供 `model` 和 `reasoningEffort`（`low`、`medium`、`high` 或 `xhigh`）。删除覆写文件或写入 `{}` 即恢复默认。空文件、损坏的 JSON、非法字段和读取错误会报错。
+
+正式启动时，若旧配置为全部五个内置档位都指定了 `model`，整个文件会移至 `config/profiles.json.bak`。已有备份时使用 `config/profiles.json.<timestamp>.bak`，需要保留的差异和额外档位可从备份复制回局部覆写。部分覆写保持原样，预检不会执行归档。
+
+桥接缓存 `model/list` 目录 10 分钟。首选模型按 ID 或模型名匹配，必要时降低强度或使用该模型默认强度，再按顺序尝试候选与可见默认模型。图片任务要求支持图片输入。显式指定的模型或强度不会被自动替换。查询暂时失败时沿用配置，目录非空且没有兼容模型时返回 `NO_COMPATIBLE_MODEL`。
+
+#### Release 更新
+
+`.env` 中的 `UPDATE_NOTIFY_ENABLED=true` 与 `AUTO_UPDATE_ENABLED=true` 分别控制更新提醒和自动更新。省略时均开启，只有 `false`、`0`、`no`、`off`（忽略大小写）会关闭对应功能。两者均关闭后不访问远端。开启任一项时，桥接就绪后异步检查一次，此后每 6 小时检查一次 [GitHub 最新 Release 的 release-manifest.json](https://github.com/pernalin9/codex-remote-mcp/releases/latest/download/release-manifest.json)。可信的 HTTPS 镜像可通过 `UPDATE_MANIFEST_URL` 指定。检查超时为 5 秒，支持 ETag。
+
+当新版本的 `schemaVersion` 不高于本地且 `requiresMigration=false` 时，自动更新会等到任务和写操作结束。工具参数变化、迁移、关闭自动更新或本地条件阻止更新时，开启提醒的用户会在 `codex_start.notices` 收到消息。回复「更新」会调用 `codex_restart_server(scope="update")`。默认繁忙时返回 `busy`，`force=true` 会中止在途任务。结果含 `status`、`from_version`、`to_version`、`requires_schema_sync` 与 `message`。若需同步，在 Gemini 页面打开左下角 **[设置] - [Developer Mode] - [Sync schema]**。
+
+更新需要干净的 Git 工作区和可快进的本地分支。请确保 `origin` 指向可信仓库，更新会执行目标版本的项目构建脚本。锁文件哈希改变时才安装依赖。构建和隔离预检通过后桥接自动重启，失败时回滚并重新构建旧版本。发布时将与版本和标签一致的根目录 `release-manifest.json` 作为同名附件上传到 GitHub Release。
+
 ### 2. 热加载、重启、Sync Schema 与 OAuth 续期
-- **热加载**：修改 `config/gemini-instructions.md`、`config/user-instructions.md`、`config/repos.json`、`config/profiles.json` **无需重启、无需重连**，在 Gemini 聊天里重新触发一次 `codex_start` 即可生效。
+- **热加载**：修改 `config/gemini-instructions.md`、`config/user-instructions.md`、`config/repos.json`、`config/profiles.default.json`、`config/profiles.json` **无需重启、无需重连**，在 Gemini 聊天里重新触发一次 `codex_start` 即可生效。
 - **重启服务**：修改 `.env` 或升级桥接代码后，执行 `npm run ctl -- restart` 生效。
 - **同步工具参数**：升级桥接并新增或修改工具参数后，在 Gemini Developer Mode 的 **Tool Schemas** 中点击 **Sync schema** 即可。
 - **OAuth 自动续期**：Gemini 保留有效的 OAuth 刷新令牌时可自动续期，关闭再打开应用可沿用原授权；仅在解除账户关联或移除应用后重新连接时，才需要通过 `npm run ctl -- copy-code <连接编号>` 重新获取一次性短码。
@@ -63,7 +93,7 @@
 | `codex_fork` / `codex_rename_thread` | 遇桌面端占用（`THREAD_BUSY`）或需剪枝时从指定已完成轮次创建持久分支（`[Gem][Fork]`） / 重命名会话 |
 | `codex_review` / `codex_execute` | 发起只读评审（支持 `ephemeral=true` 临时探针） / 仓库写任务；支持 `local_images` 本地识图与按需开启 `network_access`。已获授权的白名单项目可对单次执行传 `full_access=true` |
 | `codex_get_result` / `codex_list_jobs` | 轮询任务进度（支持最长 50s 等待、返回 `steps_completed`、`latest_note`、`shared_preview` 与长正文 `next_offset` 续读） / 按项目或线程查询任务清单 |
-| `codex_cancel_task` / `codex_restart_server` | 中止指定运行中任务 / 默认重置 Codex `app-server`。传 `scope="bridge"` 会排空任务并隔离预检，发送受理响应后才重启桥接并重载 `.env` |
+| `codex_cancel_task` / `codex_restart_server` | 中止指定运行中任务 / 默认重置 Codex `app-server`。传 `scope="bridge"` 会排空任务并隔离预检，发送受理响应后才重启桥接并重载 `.env`。传 `scope="update"` 检查 Release 并执行原地升级 |
 | `repo_list_files` / `repo_read_file` / `repo_write_file` | 仅远程暴露：安全枚举目录 / 按行或关键词读纯文本 / 在 `.ai-handoff/` 内原子写入交接文件 |
 | `repo_preview` / `repo_upload_url` | 仅远程暴露：创建 12 位短码持久多媒体预览与原始流链接 / 签发 15 分钟一次性文件回传 URL |
 

@@ -1,5 +1,6 @@
 import {threadManagement} from "../dist/thread-management.js";
 import test from "node:test";
+import * as desktop from "./desktop-fixture.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { randomBytes, createHash } from "node:crypto";
@@ -103,7 +104,7 @@ test("M0 OAuth discovery, Google callbacks, client authentication, revocation an
     const {tokens,tokenCall,revoke} = await link(origin,app.locals.issueApprovalCode,method);
     const init=await rpc(origin,tokens.access_token,"initialize",{protocolVersion:"2025-11-25",capabilities:{},clientInfo:{name:"probe",version:"1"}});
     assert.equal(init.protocolVersion,"2025-11-25");
-    assert.equal(init.serverInfo.version,"0.6.0");
+    assert.equal(init.serverInfo.version,"0.7.0");
     assert.ok(init.instructions.includes("codex_start") && !init.instructions.includes("[Codex]"));
     assert.equal(init.serverInfo.icons[0].src,issuer+"/codex-remote.png");
     const image=await fetch(origin+"/codex-remote.png");
@@ -260,7 +261,13 @@ test("approval codes expire and are bound to the browser and OAuth request",asyn
   assert.equal((await submit(second,code)).status,400);
 });
 
-test("live desktop-user bridge: new read-only thread and resume", {skip:process.env.BRIDGE_LIVE !== "1"},async()=>{
+// Keep explicit live acceptance available. The default run exercises each scenario in isolation.
+function acceptance(flag,description,offline,timeout,live){
+  const useLive=process.env[flag]==="1";
+  test((useLive?"live: ":"isolated: ")+description,{timeout:useLive?timeout:30000},useLive?live:offline);
+}
+
+acceptance("BRIDGE_LIVE","desktop-user bridge: new read-only thread and resume",desktop.resume,300000,async()=>{
   const origin = liveBridgeOrigin();
   const {tokens,revoke} = await link(origin,issueLiveCode,"client_secret_basic");
   const run = async args=>{
@@ -286,7 +293,7 @@ test("live desktop-user bridge: new read-only thread and resume", {skip:process.
   } finally {await revoke(tokens.refresh_token);}
 });
 
-test("M1 live read/write/read on one thread", {skip:process.env.BRIDGE_LIVE!=="1",timeout:600000},async()=>{
+acceptance("BRIDGE_LIVE","M1 read/write/read on one thread",desktop.permissions,600000,async()=>{
   const origin=liveBridgeOrigin();
   const {tokens,revoke}=await link(origin,issueLiveCode,"client_secret_basic");
   const call=async(name,args)=>{
@@ -324,7 +331,7 @@ test("M1 live read/write/read on one thread", {skip:process.env.BRIDGE_LIVE!=="1
 
 
 
-test("live cancellation persists an interrupted turn and releases the thread", {skip:process.env.BRIDGE_CANCEL_LIVE!=="1",timeout:180000},async()=>{
+acceptance("BRIDGE_CANCEL_LIVE","cancellation interrupts and releases the thread",desktop.cancel,180000,async()=>{
   const origin=liveBridgeOrigin();
   const {tokens,revoke}=await link(origin,issueLiveCode,"client_secret_post");
   const tool=async(name,args)=>{
@@ -361,7 +368,7 @@ test("live cancellation persists an interrupted turn and releases the thread", {
   } finally {await revoke(tokens.refresh_token);}
 });
 
-test("live ephemeral probe returns a job result without a persistent thread", {skip:process.env.BRIDGE_EPHEMERAL_LIVE!=="1",timeout:150000},async()=>{
+acceptance("BRIDGE_EPHEMERAL_LIVE","ephemeral probe without a persistent thread",desktop.ephemeral,150000,async()=>{
   const origin=liveBridgeOrigin();
   const directory=dataDirectory();
   const {tokens,revoke}=await link(origin,issueLiveCode,"client_secret_post");
@@ -389,7 +396,7 @@ test("live ephemeral probe returns a job result without a persistent thread", {s
   }finally{await revoke(tokens.refresh_token);}
 });
 
-test("live occupied parent forks through a completed turn, renames and resumes", {skip:process.env.BRIDGE_FORK_LIVE!=="1",timeout:200000},async()=>{
+acceptance("BRIDGE_FORK_LIVE","fork through a completed turn, rename and resume",desktop.branch,200000,async()=>{
   const origin=liveBridgeOrigin();
   const {tokens,revoke}=await link(origin,issueLiveCode,"client_secret_post");
   const {withAppServer}=await import("../dist/stdio.js");

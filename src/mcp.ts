@@ -1,3 +1,5 @@
+import {LOCAL_VERSION} from "./version.js";
+import type {Updater} from "./updater.js";
 import type {ThreadManagement} from "./thread-management.js";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -53,7 +55,7 @@ function readJsonBody(req: IncomingMessage, maxBytes = 7 * 1024 * 1024): Promise
   });
 }
 
-export function createApp(db: DatabaseSync, base: string, review: Reviewer, start: StartTool, getProject: ProjectTool, manage:ThreadManagement,bridgeRestart?:BridgeRestartOps) {
+export function createApp(db: DatabaseSync, base: string, review: Reviewer, start: StartTool, getProject: ProjectTool, manage:ThreadManagement,bridgeRestart?:BridgeRestartOps,updater?:Updater) {
   const app = express();
   let previewHook: ((root: string, text: string, title?: string) => unknown) | undefined;
   const jobs=new Jobs(db,review,manage.fork,(root,text,title)=>previewHook?.(root,text,title));
@@ -85,7 +87,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
     const instructions = localOnly
       ? "本地直连模式：首次调用可执行 codex_start(mode=\"local\") 查看项目、档位、最近会话与精简协作规则。"
       : "首次使用请先调用 codex_start(include_rules=true, mode=...)。模式自检：检查你当前可用工具——不能直接执行 Shell/终端命令传 mode=\"chat\"；能执行 Shell/终端命令但处于云端隔离容器（不可直读宿主机路径）传 mode=\"task\"；直接运行在宿主机本地工作区传 mode=\"local\"。后续严格遵循返回的 workflow_rules。";
-    const server = new McpServer({name:"codex-remote-mcp",version:"0.6.0",icons:[{src:base+"/codex-remote.png",mimeType:"image/png",sizes:["512x512"]}]},{instructions});
+    const server = new McpServer({name:"codex-remote-mcp",version:LOCAL_VERSION,icons:[{src:base+"/codex-remote.png",mimeType:"image/png",sizes:["512x512"]}]},{instructions});
     server.registerTool("codex_start",{
       description:"首次使用 @codex 的开场入口。请先检查当前工具是否可执行终端命令并传入对应 mode（chat / task / local），以加载匹配的协作规则、项目列表、档位与最近会话。",
       inputSchema:{
@@ -101,14 +103,15 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
         if (Buffer.byteLength(JSON.stringify(response),"utf8")>126*1024) throw new Error("START_RESPONSE_TOO_LARGE");
         return response;
       } catch(err) {
-        const code=err instanceof Error && /^(UNKNOWN_REPO|EMPTY_WORKFLOW_RULES|WORKFLOW_RULES_OVER_10000|START_RESPONSE_TOO_LARGE)$/.test(err.message)
+        const code=err instanceof Error && /^(UNKNOWN_REPO|NO_COMPATIBLE_MODEL|EMPTY_WORKFLOW_RULES|WORKFLOW_RULES_OVER_10000|START_RESPONSE_TOO_LARGE)$/.test(err.message)
           ? err.message : "START_CONFIG_UNAVAILABLE";
         return {isError:true,content:[{type:"text",text:JSON.stringify({error:code})}]};
       }
     });
     registerTools(server,jobs,start,full,getProject,manage,bridgeRestart &&
       ((force,key)=>jobs.restartBridge(force,key,bridgeRestart,run=>afterHttpResponse(res,run))),
-      localOnly ? undefined : media, localOnly);
+      localOnly ? undefined : media, localOnly, updater && bridgeRestart &&
+        ((force,key)=>updater.request(jobs,bridgeRestart,force,key,run=>afterHttpResponse(res,run))));
     return server;
   }
 

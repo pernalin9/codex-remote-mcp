@@ -17,6 +17,8 @@ function fixture(t) {
   for(const entry of fs.readdirSync(new URL("../dist",import.meta.url))){
     if(entry.endsWith(".js"))fs.copyFileSync(new URL("../dist/"+entry,import.meta.url),path.join(dist,entry));
   }
+  fs.copyFileSync(new URL("../package.json",import.meta.url),path.join(home,"package.json"));
+  fs.copyFileSync(new URL("../config/profiles.default.json",import.meta.url),path.join(config,"profiles.default.json"));
   fs.writeFileSync(path.join(config,"profiles.json"),JSON.stringify({default:{model:"test",reasoningEffort:"low"},coding:{model:"test",reasoningEffort:"low"}}));
   const repos=path.join(config,"repos.json");
   const write=value=>fs.writeFileSync(repos,JSON.stringify(value));
@@ -191,7 +193,9 @@ test("repo CLI preserves the configuration format and doctor reports effective m
   assert.deepEqual(onDisk().repos,manual);
   const {db,add}=openState(path.join(f.codex,"state_5.sqlite"));
   try{
+    fs.unlinkSync(path.join(f.home,"config","profiles.json"));
     const initial=f.cli("cli-doctor").stdout;
+    assert.match(initial,/\[OK\] config\/profiles\.default\.json .*5 profiles/);
     assert.match(initial,/\[OK\] config\/repos\.json .*Mode: all\. Manual: 1\. Automatically discovered: 0/);
     add("off","Offline",0,0,[path.join(f.home,"offline")]);
     const diagnostic=f.cli("cli-doctor").stdout;

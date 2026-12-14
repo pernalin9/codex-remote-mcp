@@ -1,3 +1,4 @@
+import {LOCAL_VERSION} from "./version.js";
 import { statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -93,7 +94,7 @@ function openServer(exe:string,cwd:string,sandboxTmp?:string,experimental=false)
       const timer=setTimeout(()=>fail("APP_SERVER_TIMEOUT"),timeoutMs);
       try {
         if(!initialized){
-          await request("initialize",{clientInfo:{name:"codex_remote_mcp",title:"Gemini Codex Bridge",version:"0.6.0"},capabilities:experimental?{experimentalApi:true,requestAttestation:false}:null} satisfies InitializeParams);
+          await request("initialize",{clientInfo:{name:"codex_remote_mcp",title:"Gemini Codex Bridge",version:LOCAL_VERSION},capabilities:experimental?{experimentalApi:true,requestAttestation:false}:null} satisfies InitializeParams);
           notify({method:"initialized",params:{}});initialized=true;
         }
         return await run({request,notify,onNotice:fn=>{listener=fn;},until:work=>Promise.race([work,failed.promise])});
@@ -133,7 +134,7 @@ export async function resetCodexServers(){
   const leases=[...idle];idle.clear();
   await Promise.all(leases.map(l=>{clearTimeout(l.timer);return l.server.close();}));
 }
-function authStamp(){
+export function authStamp(){
   try{const st=statSync(path.join(process.env.CODEX_HOME??path.join(os.homedir(),".codex"),"auth.json"));return st.mtimeMs+"/"+st.size;}
   catch{return "absent";}
 }

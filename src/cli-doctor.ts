@@ -8,7 +8,7 @@ import { checkProjectDirectories, fullAccessProjects, projectCatalog } from "./p
 import { bridgePort, codexExecutable, dataDirectory, loadBridgeEnv, projectRoot, publicOrigin } from "./runtime.js";
 import { withAppServer } from "./stdio.js";
 import type { GetAccountResponse } from "./generated/app-server-schema/v2/GetAccountResponse";
-import type { ModelListResponse } from "./generated/app-server-schema/v2/ModelListResponse";
+import {listModels} from "./models.js";
 
 type Level="OK"|"WARN"|"FAIL";
 function report(level:Level,check:string,detail:string) {
@@ -52,15 +52,7 @@ async function inspectCodex() {
   try{
     const {account,models}=await withAppServer(executable,projectRoot,undefined,12000,async rpc=>{
       const {account}=await rpc.request<GetAccountResponse>("account/read",{refreshToken:false});
-      const models:ModelListResponse["data"]=[];
-      let cursor:string|null=null;
-      do{
-        const page:ModelListResponse=await rpc.request("model/list",{includeHidden:false,limit:50,cursor});
-        models.push(...page.data.filter(model=>!model.hidden));
-        if(page.nextCursor===cursor)break;
-        cursor=page.nextCursor;
-      }while(cursor && models.length<100);
-      return {account,models};
+      return {account,models:(await listModels(rpc)).filter(m=>!m.hidden)};
     });
     report("OK","App server","initialize and model/list responded.");
     if(account){
@@ -133,8 +125,8 @@ try {
 }catch{
   report("FAIL","ALLOW_FULL_ACCESS_REPOS","Check the project catalog.");
 }
-check("config/profiles.json",()=>Object.keys(profiles()).length+" profiles.",
-  "Fill config/profiles.json with valid model IDs and reasoning settings, including default and coding.");
+check("config/profiles.default.json + optional config/profiles.json",()=>Object.keys(profiles()).length+" profiles.",
+  "Check the built-in profiles and any local overrides for valid models, efforts and fallbacks.");
 check("config/gemini-instructions.md + config/user-instructions.md",()=>{
   const summary=(["chat","task","local"] as const).map(mode=>{
     const {text,userLoaded}=readWorkflowRules(mode);

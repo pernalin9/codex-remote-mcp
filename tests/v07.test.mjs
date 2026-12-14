@@ -1,0 +1,435 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import {execFileSync} from "node:child_process";
+import {createServer} from "node:http";
+import {once} from "node:events";
+import {setImmediate as tick} from "node:timers/promises";
+import {DatabaseSync} from "node:sqlite";
+import {configuredBridge} from "./config-fixture.mjs";
+import {modelCatalog,selectModel} from "../dist/models.js";
+import {compareVersions,ReleaseFeed,releaseNotices} from "../dist/release.js";
+import {updateSettings} from "../dist/runtime.js";
+import {Updater,UPDATE_INTERVAL_MS,installRelease,updateResult} from "../dist/updater.js";
+import {LOCAL_VERSION,LOCAL_SCHEMA_VERSION} from "../dist/version.js";
+import {Jobs} from "../dist/jobs.js";
+
+const read=name=>fs.readFileSync(new URL("../"+name,import.meta.url),"utf8");
+const defaults=JSON.parse(read("config/profiles.default.json"));
+const settings=updateSettings({});
+const release={version:"0.8.0",tag:"v0.8.0",schemaVersion:2,requiresMigration:false,summary:"fixture"};
+const getFeed=(m=release,options=settings)=>new ReleaseFeed(options,async()=>Response.json(m));
+const simple="检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。";
+const sync="检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。完成后在gemini页面打开左下角[设置] - [Developer Mode] - [Sync schema] 即可立刻生效";
+
+async function profileFixture(t){
+  const fixture=configuredBridge(t);
+  const {projectRoot}=await fixture("runtime");
+  assert.match(path.basename(projectRoot),/^bridge-fixture-/);
+  const file=path.join(projectRoot,"config","profiles.json");
+  const write=v=>fs.writeFileSync(file,typeof v==="string"?v:JSON.stringify(v));
+  return {fixture,file,write,projectRoot,...await fixture("config")};
+}
+
+test("default and optional profiles reload independently, merge fields and replace whole fallback arrays",async t=>{
+  const {profiles,file,write,archiveLegacyFullProfiles}=await profileFixture(t);
+  fs.unlinkSync(file);
+  assert.deepEqual(profiles(),defaults);
+  write({});
+  assert.deepEqual(profiles(),defaults);
+  write({coding:{reasoningEffort:"high"},probe:{fallbacks:[]},custom:{model:"local",reasoningEffort:"low"}});
+  assert.deepEqual(profiles(),{...defaults,coding:{...defaults.coding,reasoningEffort:"high"},
+    probe:{...defaults.probe,fallbacks:[]},custom:{model:"local",reasoningEffort:"low"}});
+  const changed=structuredClone(defaults);
+  changed.coding.model="new-coding";
+  fs.writeFileSync(path.join(path.dirname(file),"profiles.default.json"),JSON.stringify(changed));
+  assert.equal(profiles().coding.model,"new-coding");
+  const {deep_review,...partial}=defaults;
+  write(partial);
+  archiveLegacyFullProfiles();
+  assert.equal(fs.existsSync(file),true);
+  assert.equal(profiles().coding.model,defaults.coding.model);
+  for(const value of ["","{","null","[]",{coding:{effort:"low"}},{coding:{model:" "}},
+    {coding:{reasoningEffort:"maximum"}},{coding:{fallbacks:[{}]}},{custom:{model:"incomplete"}}]){
+    write(value);
+    assert.throws(profiles);
+    assert.throws(archiveLegacyFullProfiles);
+    assert.ok(fs.existsSync(file));
+  }
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  assert.throws(profiles);
+});
+
+test("full legacy migration is explicit and preserves both original and timestamped backups",async t=>{
+  const {profiles,file,write,archiveLegacyFullProfiles}=await profileFixture(t);
+  const legacy=Object.fromEntries(Object.keys(defaults).map(k=>[k,{model:"old-"+k}]));
+  write(legacy);
+  assert.equal(profiles().default.model,"old-default");
+  assert.ok(!fs.existsSync(file+".bak"));
+  archiveLegacyFullProfiles();
+  assert.deepEqual(profiles(),defaults);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file+".bak")),legacy);
+  write(defaults);
+  archiveLegacyFullProfiles();
+  const backup=fs.readdirSync(path.dirname(file)).find(n=>/^profiles\.json\.\d+\.bak$/.test(n));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(file),backup))),defaults);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file+".bak")),legacy);
+});
+
+const model=(name,extra={})=>({id:"id-"+name,model:name,defaultReasoningEffort:"medium",
+  supportedReasoningEfforts:["low","medium"].map(reasoningEffort=>({reasoningEffort})),inputModalities:["text"],...extra});
+
+test("model/list deduplicates cyclic cursors, caches success for ten minutes and tolerates failures",async t=>{
+  const cursors=[];
+  const rpc={request:async(method,{cursor})=>{
+    assert.equal(method,"model/list");
+    cursors.push(cursor);
+    return {data:[model("m"+cursor)],nextCursor:cursor==="a"?"b":"a"};
+  }};
+  t.mock.timers.enable({apis:["Date"],now:1000});
+  const list=()=>modelCatalog("mock","",undefined,rpc);
+  assert.equal((await list()).length,3);
+  await list();
+  assert.deepEqual(cursors,[null,"a","b"]);
+  t.mock.timers.tick(600000);
+  await list();
+  assert.equal(cursors.length,6);
+  const absent=await modelCatalog("failed","",undefined,{request:async()=>{throw Error("APP_SERVER_TIMEOUT");}});
+  assert.deepEqual(selectModel(defaults.review,absent),{model:"gpt-6.3-astra",reasoningEffort:"high"});
+});
+
+test("model resolution uses canonical names, lower effort, ordered candidates, image support and visible defaults",()=>{
+  const p={model:"id-preferred",reasoningEffort:"xhigh",fallbacks:[
+    {model:"a",reasoningEffort:"low"},{model:"b",reasoningEffort:"medium"}]};
+  const other=model("other",{isDefault:true});
+  const list=[other,model("b",{inputModalities:["text","image"]}),model("a"),model("preferred")];
+  assert.deepEqual(selectModel(p,list),{model:"preferred",reasoningEffort:"medium"});
+  assert.deepEqual(selectModel(p,list.slice(0,-1)),{model:"a",reasoningEffort:"low"});
+  assert.deepEqual(selectModel(p,list,{local_images:["x"]}),{model:"b",reasoningEffort:"medium"});
+  assert.deepEqual(selectModel(p,[model("secret",{hidden:true,isDefault:true}),other]),{model:"other",reasoningEffort:"medium"});
+  assert.throws(()=>selectModel(p,[other],{local_images:["x"]}),/NO_COMPATIBLE_MODEL/);
+  assert.throws(()=>selectModel(p,[model("unrelated")]),/NO_COMPATIBLE_MODEL/);
+  assert.throws(()=>selectModel(p,list,{model_override:"missing"}),/NO_COMPATIBLE_MODEL/);
+  assert.throws(()=>selectModel(p,list,{reasoning_effort:"high"}),/NO_COMPATIBLE_MODEL/);
+  const input=Object.freeze({model_override:"id-b",reasoning_effort:"low"});
+  assert.deepEqual(selectModel(p,list,input),{model:"b",reasoningEffort:"low"});
+  assert.deepEqual(selectModel(p,[],input),{model:"id-b",reasoningEffort:"low"});
+});
+
+test("no compatible model fails before fork and internal selections preserve desktop queue eligibility",async t=>{
+  const {fixture}=await profileFixture(t);
+  const {Jobs}=await fixture("jobs");
+  const {ReviewError}=await fixture("app-server-client");
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  let forks=0,sends=0;
+  const run=async input=>{
+    assert.equal(input.selection.model,"resolved");
+    throw new ReviewError("THREAD_BUSY","parent","THREAD_BUSY");
+  };
+  run.select=async(_,input)=>selectModel(defaults.coding,[model("resolved",{isDefault:true})],input);
+  run.queue={submit:async(input,cwd,id,signal,cb)=>{
+    assert.equal(input.model_override,undefined);
+    assert.equal(input.reasoning_effort,undefined);
+    sends++;
+    cb.record({cwd,client_id:id,thread_id:"parent",model:input.selection.model});
+  },track:async()=>({final_response:"queued"})};
+  const jobs=new Jobs(db,run,async()=>{forks++;});
+  const mismatch=await jobs.submit("execute",{repo:"pic",prompt:"test",model_override:"missing",
+    fork_from:{thread_id:"parent",last_turn_id:"anchor",title:"fork"}});
+  assert.equal(mismatch.error_code,"NO_COMPATIBLE_MODEL");
+  assert.equal(forks,0);
+  const input=Object.freeze({repo:"pic",thread_id:"parent",prompt:"next"});
+  const result=await jobs.submit("review",input);
+  assert.equal(result.delivery,"desktop_queue");
+  assert.equal(result.model_used,"resolved");
+  assert.equal(sends,1);
+  assert.ok(!("model_override" in input || "reasoning_effort" in input));
+});
+
+test("release metadata, semver ordering, schema gates and locked deployment copy",()=>{
+  const m=JSON.parse(read("release-manifest.json"));
+  assert.equal(LOCAL_VERSION,"0.7.0");
+  assert.equal(LOCAL_SCHEMA_VERSION,2);
+  assert.equal(m.version,LOCAL_VERSION);
+  assert.equal(m.tag,"v"+LOCAL_VERSION);
+  assert.equal(m.schemaVersion,LOCAL_SCHEMA_VERSION);
+  assert.equal(m.requiresMigration,false);
+  assert.equal(m.summary,"默认模型策略自动演进、精简部署引导，并新增基于 GitHub Release 的自动更新与更新提醒。");
+  assert.equal(JSON.parse(read("package-lock.json")).packages[""].version,LOCAL_VERSION);
+  for(const [a,b] of [["0.10.0","0.9.8"],["1.0.0","0.99.99"],["1.0.0","1.0.0-rc.1"],["1.0.0-rc.10","1.0.0-rc.2"]]){
+    assert.equal(compareVersions(a,b),1);
+    assert.equal(compareVersions(b,a),-1);
+  }
+  assert.equal(compareVersions("1.2.3+build","1.2.3"),0);
+  assert.throws(()=>compareVersions("1.02.3","1.2.3"));
+  assert.equal(UPDATE_INTERVAL_MS,21600000);
+  assert.deepEqual(releaseNotices(settings,m),[]);
+  for(const extra of [{requiresMigration:true},{schemaVersion:3}]){
+    assert.equal(releaseNotices(settings,{...release,...extra})[0].message,sync);
+  }
+  assert.equal(releaseNotices(settings,release,true)[0].message,simple);
+  const prompt=read("DEPLOY_PROMPT.md");
+  const lines=prompt.split(/\r?\n/);
+  for(const line of [
+    "### 阶段二：确认公网入口与核对默认配置",
+    "**第一块：需要你确认（1 项）**",
+    "**公网 HTTPS 暴露方案**（请我选择并确认域名）：",
+    "**第二块：以下将按默认配置自动完成**",
+    "- **本地端口与登录自启**：使用探测到的首个空闲端口（默认从 `9088` 起），并开启登录自启。",
+    "- **模型档位**：默认自动同步最新推荐模型策略，持续兼容最新模型，无需手动维护。",
+    "- **自动更新与更新提醒**：默认开启自动更新（无需手动确认的新版本自动升级）与更新提醒（每 6 小时检测一次最新 Release）。",
+    "- **项目访问与默认项目**：自动同步 Codex 全部项目（`all` 模式），默认项目为「<推荐项目名>」。",
+    "以上默认配置如需更改或了解详情，直接告诉我即可。"
+  ])assert.ok(lines.includes(line),line);
+  assert.doesNotMatch(prompt,/默认即可|4 项决策|profiles\.json/);
+});
+
+test("release GET uses ETag, follows HTTPS redirects only, ignores failures and never runs remote commands",async t=>{
+  let count=0,body=JSON.stringify({...release,command:"ignored"});
+  const server=createServer((req,res)=>{
+    count++;
+    assert.equal(req.method,"GET");
+    if(count===1){res.writeHead(302,{location:"https://mirror.example/asset"});return res.end();}
+    if(count===3){
+      assert.equal(req.headers["if-none-match"],'"v1"');
+      res.writeHead(304);return res.end();
+    }
+    res.writeHead(count===4?503:200,{etag:'"v1"'});res.end(body);
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  t.after(()=>server.close());
+  const feed=new ReleaseFeed(settings,(url,init)=>fetch("http://127.0.0.1:"+server.address().port+url.pathname,init));
+  assert.deepEqual(await feed.refresh(),release);
+  assert.deepEqual(await feed.refresh(),release);
+  assert.equal(await feed.refresh(),undefined);
+  for(body of ["{",JSON.stringify({...release,tag:"v1"}),JSON.stringify({...release,version:"BAD",tag:"vBAD"})," ".repeat(65537)]){
+    assert.equal(await feed.refresh(),undefined);
+  }
+  assert.deepEqual(feed.latest,release);
+  let calls=0;
+  const redirect=new ReleaseFeed(settings,async()=>{calls++;return new Response(null,{status:302,headers:{location:"http://invalid"}});});
+  assert.equal(await redirect.refresh(),undefined);
+  assert.equal(calls,1);
+  assert.equal(await new ReleaseFeed(settings,async()=>{throw Error("timeout");}).refresh(),undefined);
+});
+
+test("all four switch combinations separate network checks, notices, and automatic updates",async t=>{
+  assert.equal(settings.auto,true);
+  assert.equal(settings.notify,true);
+  assert.equal(settings.url,"https://github.com/pernalin9/codex-remote-mcp/releases/latest/download/release-manifest.json");
+  for(const value of ["FaLsE","0","NO","off"," Off "]){
+    assert.equal(updateSettings({UPDATE_NOTIFY_ENABLED:value}).notify,false);
+    assert.equal(updateSettings({AUTO_UPDATE_ENABLED:value}).auto,false);
+  }
+  assert.equal(updateSettings({AUTO_UPDATE_ENABLED:"disabled"}).auto,true);
+  for(const notify of [true,false])for(const auto of [true,false]){
+    const options={...settings,auto,notify};
+    let requests=0,updates=0;
+    const feed=new ReleaseFeed(options,async()=>{requests++;return Response.json(release);});
+    const updater=new Updater(feed,async()=>{updates++;return updateResult("DIRTY_WORKTREE","dirty",release);});
+    const db=new DatabaseSync(":memory:");
+    const jobs=new Jobs(db,async()=>{});
+    updater.start(jobs,{});
+    await tick();
+    updater.stop();
+    db.close();
+    assert.equal(requests,Number(auto||notify));
+    assert.equal(updates,Number(auto));
+    assert.deepEqual(updater.notices().map(n=>n.message),notify?[simple]:[]);
+    assert.deepEqual(releaseNotices(options,{...release,schemaVersion:99}).map(n=>n.message),notify?[sync]:[]);
+  }
+});
+
+test("automatic updates wait for idle, back off after failure and never apply schema/migration updates",async t=>{
+  t.mock.timers.enable({apis:["Date","setInterval","setTimeout"],now:1000});
+  let checks=0,runs=0,remote=release;
+  const feed=new ReleaseFeed(settings,async()=>{checks++;return Response.json(remote);});
+  const updater=new Updater(feed,async()=>{runs++;return updateResult("NOT_GIT_REPO","local",release);});
+  const db=new DatabaseSync(":memory:");
+  const jobs=new Jobs(db,async()=>{});
+  t.after(()=>{updater.stop();db.close();});
+  const gate=Promise.withResolvers();
+  const mutation=jobs.mutate(new AbortController().signal,()=>gate.promise);
+  updater.start(jobs,{});
+  await tick();
+  assert.equal(runs,0);
+  gate.resolve();await mutation;
+  t.mock.timers.tick(30000);await tick();
+  assert.equal(runs,1);
+  assert.equal(updater.notices()[0].message,simple);
+  t.mock.timers.tick(UPDATE_INTERVAL_MS-30000);await tick();
+  assert.equal(checks,2);
+  assert.equal(runs,1);
+  for(const extra of [{schemaVersion:3},{requiresMigration:true}]){
+    remote={...release,...extra};
+    t.mock.timers.tick(UPDATE_INTERVAL_MS);await tick();
+    assert.equal(updater.notices()[0].message,sync);
+    assert.equal(runs,1);
+  }
+});
+
+test("manual update drains once and schedules a single restart after response",async t=>{
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const jobs=new Jobs(db,async()=>{});
+  const gate=Promise.withResolvers();
+  const mutation=jobs.mutate(new AbortController().signal,signal=>new Promise(resolve=>{
+    signal.addEventListener("abort",()=>resolve("aborted"));
+  }));
+  const m={...release,schemaVersion:3};
+  const updater=new Updater(getFeed(m),async(feed,preflight)=>{await preflight();return updateResult("restarting","ok",m);});
+  let starts=0,checks=0,respond;
+  const ops={preflight:async()=>{checks++;await gate.promise;},launch:()=>{starts++;}};
+  const request=force=>updater.request(jobs,ops,force,"manual",run=>{respond=run;});
+  assert.equal((await request(false)).status,"busy");
+  const first=request(true),duplicate=request(true);
+  assert.equal(await mutation,"aborted");
+  assert.equal(jobs.idle(),false);
+  assert.throws(()=>jobs.assertMutable(),/SERVER_RESTARTING/);
+  gate.resolve();
+  const result=await first;
+  assert.deepEqual(result,await duplicate);
+  assert.equal(checks,1);
+  assert.equal(result.requires_schema_sync,true);
+  assert.equal(starts,0);
+  respond();await tick();
+  assert.equal(starts,1);
+});
+
+function tempRepo(t,lockChanged=false){
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"bridge-update-"));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true,maxRetries:3}));
+  const source=path.join(home,"source"),cwd=path.join(home,"checkout");
+  fs.mkdirSync(source);
+  const run=(dir,...args)=>execFileSync("git",["-c","user.name=Test","-c","user.email=test@example.invalid",
+    "-c","commit.gpgsign=false",...args],{cwd:dir,encoding:"utf8",windowsHide:true,stdio:"pipe"}).trim();
+  const git=(...args)=>run(cwd,...args);
+  run(source,"init","-b","main");
+  const write=(version,lock)=>{
+    fs.writeFileSync(path.join(source,"package.json"),JSON.stringify({version}));
+    fs.writeFileSync(path.join(source,"package-lock.json"),JSON.stringify({lock}));
+    run(source,"add","package.json","package-lock.json");
+    run(source,"commit","-m",version);
+  };
+  write(LOCAL_VERSION,1);
+  run(home,"clone","--no-local",source,cwd);
+  const prev=git("rev-parse","HEAD");
+  write(release.version,lockChanged?2:1);
+  run(source,"tag","-a",release.tag,"-m","test");
+  const target=run(source,"rev-parse","HEAD");
+  const calls=[];
+  const npm=async args=>{calls.push(args.join(" "));};
+  const apply=(preflight=async()=>{},feed=getFeed(),automatic=false,runner=npm)=>
+    installRelease(feed,preflight,automatic,cwd,runner);
+  return {home,cwd,git,prev,target,calls,apply,npm};
+}
+
+test("updater refuses non-repositories, dirty files, detached HEAD and divergent history",async t=>{
+  const {home,cwd,git,prev,calls,apply}=tempRepo(t);
+  const never=new ReleaseFeed(settings,async()=>{throw Error("unexpected request");});
+  assert.equal((await installRelease(never,async()=>{},false,home)).status,"NOT_GIT_REPO");
+  fs.writeFileSync(path.join(cwd,"untracked"),"keep");
+  assert.equal((await apply(undefined,never)).status,"DIRTY_WORKTREE");
+  assert.equal(fs.readFileSync(path.join(cwd,"untracked"),"utf8"),"keep");
+  fs.unlinkSync(path.join(cwd,"untracked"));
+  git("checkout","--detach",prev);
+  assert.equal((await apply()).status,"DETACHED_HEAD");
+  git("checkout","main");
+  git("commit","--allow-empty","-m","local work");
+  const local=git("rev-parse","HEAD");
+  assert.equal((await apply()).status,"NON_FAST_FORWARD");
+  assert.equal(git("rev-parse","HEAD"),local);
+  assert.deepEqual(calls,["run build"]);
+});
+
+test("updater rechecks eligibility and fast-forwards without installing when lock hash is unchanged",async t=>{
+  const {git,prev,target,calls,apply}=tempRepo(t);
+  assert.equal((await apply(undefined,getFeed(JSON.parse(read("release-manifest.json"))))).status,"up_to_date");
+  const feed=getFeed({...release,schemaVersion:3});
+  assert.equal((await apply(undefined,feed,true)).status,"confirmation_required");
+  assert.equal(git("rev-parse","HEAD"),prev);
+  const result=await apply(async()=>{calls.push("preflight");},feed);
+  assert.equal(result.status,"restarting");
+  assert.equal(result.from_version,LOCAL_VERSION);
+  assert.equal(result.to_version,release.version);
+  assert.equal(result.requires_schema_sync,true);
+  assert.equal(git("rev-parse","HEAD"),target);
+  assert.equal(git("branch","--show-current"),"main");
+  assert.equal(git("status","--porcelain"),"");
+  assert.deepEqual(calls,["run build","preflight"]);
+});
+
+for(const stage of ["install","build","preflight"]){
+  test("updater restores commit, dependencies and old build after failed "+stage,async t=>{
+    const {git,prev,calls,apply,npm}=tempRepo(t,true);
+    let failed=false;
+    const fail=()=>{failed=true;throw Error("fixture failure");};
+    const result=await apply(async()=>{if(stage==="preflight")fail();},getFeed(),false,async args=>{
+      await npm(args);
+      if(!failed && args.includes(stage))fail();
+    });
+    assert.equal(result.status,stage.toUpperCase()+"_FAILED");
+    assert.equal(git("rev-parse","HEAD"),prev);
+    assert.equal(git("status","--porcelain"),"");
+    const install="install --no-audit --no-fund";
+    assert.deepEqual(calls,[install,...stage==="install"?[]:["run build"],install,"run build"]);
+  });
+}
+
+test("codex_start reports effective profiles and cached notices without warnings or network access",async t=>{
+  const {fixture,projectRoot}=await profileFixture(t);
+  const original=process.cwd();
+  fs.writeFileSync(path.join(projectRoot,"app-server"),`
+    import {createInterface} from "node:readline";
+    createInterface({input:process.stdin}).on("line",line=>{
+      const {id,method}=JSON.parse(line);
+      if(id===undefined)return;
+      const result=method==="model/list"?{data:[${JSON.stringify(model("account-default",{isDefault:true}))}]}:
+        method==="thread/list"?{data:[]}:method==="account/read"?{account:null}:{};
+      console.log(JSON.stringify({id,result}));
+    });`);
+  const {createStart}=await fixture("start");
+  const updater=new Updater(getFeed({...release,requiresMigration:true}));
+  const start=createStart(process.execPath,updater.notices);
+  process.chdir(projectRoot);
+  try{
+    const before=await start({});
+    assert.ok(!("notices" in before));
+    await updater.feed.refresh();
+    const result=await start({});
+    assert.deepEqual(result.warnings,[]);
+    assert.deepEqual(result.notices,[{code:"UPDATE_REQUIRES_CONFIRMATION",message:sync}]);
+    assert.deepEqual(Object.keys(result.profiles),Object.keys(defaults));
+    for(const value of Object.values(result.profiles)){
+      assert.deepEqual(value,{model:"account-default",reasoningEffort:"medium"});
+    }
+  }finally{process.chdir(original);}
+});
+
+test("missing tags and failed fetch restore the old build without installing dependencies",async t=>{
+  const {git,prev,calls,apply}=tempRepo(t);
+  const missing=getFeed({...release,tag:"v0.9.0",version:"0.9.0"});
+  assert.equal((await apply(undefined,missing)).status,"INVALID_RELEASE_TAG");
+  git("remote","remove","origin");
+  assert.equal((await apply()).status,"FETCH_FAILED");
+  assert.equal(git("rev-parse","HEAD"),prev);
+  assert.deepEqual(calls,["run build","run build"]);
+});
+
+test("an edit made during manifest download is retained and stops the update",async t=>{
+  const {cwd,git,prev,calls,apply}=tempRepo(t);
+  const file=path.join(cwd,"package.json");
+  const feed=new ReleaseFeed(settings,async()=>{
+    fs.writeFileSync(file,"local unsaved work");
+    return Response.json(release);
+  });
+  assert.equal((await apply(undefined,feed)).status,"DIRTY_WORKTREE");
+  assert.equal(git("rev-parse","HEAD"),prev);
+  assert.equal(fs.readFileSync(file,"utf8"),"local unsaved work");
+  assert.deepEqual(calls,[]);
+});

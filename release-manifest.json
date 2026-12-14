@@ -1,0 +1,7 @@
+{
+  "version": "0.7.0",
+  "tag": "v0.7.0",
+  "schemaVersion": 2,
+  "requiresMigration": false,
+  "summary": "默认模型策略自动演进、精简部署引导，并新增基于 GitHub Release 的自动更新与更新提醒。"
+}

@@ -28,7 +28,8 @@ function annotations(title:string,readOnlyHint:boolean,destructiveHint=false,ide
   return {title,readOnlyHint,destructiveHint,idempotentHint,openWorldHint};
 }
 export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:boolean,getProject:ProjectTool,manage:ThreadManagement,
-  restartBridge?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>,media?:MediaOps,localOnly=false){
+  restartBridge?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>,media?:MediaOps,localOnly=false,
+  update?:(force:boolean,key?:string)=>ReturnType<Jobs["restartBridge"]>){
   const input={
     prompt:z.string().trim().min(1).max(32768).describe("交给 Codex 的任务和验收要求。"),
     repo:repoName.optional().describe("项目全称或别名。续接时省略可按线程归属识别，新任务省略则使用默认项目。"),
@@ -82,11 +83,15 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
   server.registerTool("codex_get_result",{description:"查询阶段、最近活动和结果；传回 next_offset 续读。",inputSchema:{...id,wait_seconds:wait(50),offset:offset.describe("读取最终回复的后续页时传上一页 next_offset，默认 0。")},annotations:annotations("查询结果",true)},args=>safe(()=>jobs.get(args.job_id,args.wait_seconds,args.offset)));
   server.registerTool("codex_list_jobs",{description:"最近任务摘要，可按项目和线程过滤。",inputSchema:{repo:repoName.optional().describe("只返回此项目的任务，接受全称或别名。"),thread_id:threadId.optional().describe("只返回此线程的任务。"),limit:z.number().int().min(1).max(30).default(10).describe("最多返回的任务数，默认 10。")},annotations:annotations("最近任务",true)},args=>safe(()=>jobs.list(args.limit,args.thread_id,args.repo)));
   server.registerTool("codex_cancel_task",{description:"中止指定任务。",inputSchema:id,annotations:annotations("中止任务",true,true,false)},args=>safe(()=>{access();return jobs.cancel(args.job_id);}));
-  server.registerTool("codex_restart_server",{description:"默认重启 Codex app-server 会话。scope=bridge 先隔离预检，再重启桥接主进程。",inputSchema:{
+  server.registerTool("codex_restart_server",{description:"默认重启 Codex app-server 会话。scope=bridge 先隔离预检，再重启桥接主进程。scope=update 升级到最新 Release 并重启。",inputSchema:{
     force:z.boolean().default(false).describe("默认 false，存在运行中任务时返回 busy。传 true 先中止运行任务。"),
-    scope:z.enum(["codex","bridge"]).default("codex").describe("默认 codex。bridge 重启桥接，重新加载 .env。"),
+    scope:z.enum(["codex","bridge","update"]).default("codex").describe("默认 codex。bridge 重启桥接，重新加载 .env。update 执行原地升级。"),
     idempotency_key:str.optional().describe("重试同一次桥接重启时沿用此键。")
   },annotations:annotations("重启服务",true,true,false)},args=>safe(async()=>{access();
+    if(args.scope==="update"){
+      if(!update)throw Error("UPDATE_UNAVAILABLE");
+      return update(args.force,args.idempotency_key);
+    }
     if(args.scope==="bridge"){
       if(!restartBridge)throw Error("BRIDGE_RESTART_UNAVAILABLE");
       return restartBridge(args.force,args.idempotency_key);

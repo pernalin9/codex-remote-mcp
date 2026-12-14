@@ -1,3 +1,5 @@
+import {archiveLegacyFullProfiles} from "./config.js";
+import {Updater} from "./updater.js";
 import { mkdirSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
 import { once } from "node:events";
@@ -59,10 +61,13 @@ if(preflight){
 }
 const release = lockDataDirectory(data);
 try {
+  if(!preflight)archiveLegacyFullProfiles();
   const db = new DatabaseSync(path.join(data,"oauth.sqlite"));
   try {
-    const app = createApp(db,base,createReviewer(exe),createStart(exe),createGetProject(exe),threadManagement(exe),
-      preflight?undefined:bridgeRestartOperations(data));
+    const ops=preflight?undefined:bridgeRestartOperations(data);
+    const updater=preflight?undefined:new Updater();
+    const app = createApp(db,base,createReviewer(exe),createStart(exe,updater?.notices),createGetProject(exe),threadManagement(exe),
+      ops,updater);
     const server = app.listen(port,"127.0.0.1");
     server.keepAliveTimeout = 120_000;
     server.headersTimeout = 125_000;
@@ -86,8 +91,10 @@ try {
         handleLocalMcp:app.locals.handleLocalMcp
       });
       console.info("Listening at 127.0.0.1:"+address.port);
+      if(ops)updater?.start(app.locals.jobs,ops);
       await stopping.promise;
     } finally {
+      updater?.stop();
       process.off("SIGTERM",shutdown);
       process.off("SIGINT",shutdown);
       if(preflight){

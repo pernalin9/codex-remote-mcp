@@ -1,3 +1,4 @@
+import {updateResult,type UpdateResult} from "./updater.js";
 import {DatabaseSync} from "node:sqlite";
 import {randomUUID,createHash} from "node:crypto";
 import {realpathSync} from "node:fs";
@@ -256,6 +257,11 @@ export class Jobs {
     let status="failed",out:Record<string,unknown>={};
     let forkWarning:string|undefined;
     try{
+      // Resolve before creating a fork. User overrides alone determine queue eligibility.
+      if(this.run.select){
+        input={...input,selection:await this.run.select(root,input,signal)};
+        signal.throwIfAborted();
+      }
       if(input.fork_from && input.repo && this.fork){
         const branch=await this.fork({
           repo:input.repo,...input.fork_from,expectedRoot:input.boundThreadRoot ? root : undefined,sandbox:input.full_access?"danger-full-access":"workspace-write"
@@ -335,22 +341,31 @@ export class Jobs {
       return {status:"restarted",runtime:await probe()};
     }finally{this.restarting=false;}
   }
-  private bridgeRestart?:{key?:string;result:Promise<BridgeRestartResult>};
-  async restartBridge(force:boolean,key:string|undefined,ops:BridgeRestartOps,afterResponse:(run:()=>void)=>void){
+  idle(){
+    return !this.live.size && !this.mutations.size && !this.restarting && !this.draining && !this.stopping;
+  }
+  private bridgeRestart?:{key?:string;result:Promise<RestartResult>};
+  async restartBridge(force:boolean,key:string|undefined,ops:BridgeRestartOps,afterResponse:(run:()=>void)=>void,
+    update?:()=>Promise<UpdateResult>){
+    if(key && update)key="update\0"+key;
     // A retry during preflight waits for the original decision and never schedules another helper.
     if(key && this.bridgeRestart?.key===key)return this.bridgeRestart.result;
     if(key){
       const accepted=ops.accepted?.(key);
       if(accepted)return accepted;
     }
+    if(update && (this.restarting || this.draining || this.stopping || (!force && !this.idle()))){
+      return {...updateResult("busy","有任务或服务操作正在进行，请稍后重试。"),job_ids:[...this.live.keys()]};
+    }
     this.assertAccepting();
     if(!force && (this.live.size || this.mutations.size))return {status:"busy",scope:"bridge",job_ids:[...this.live.keys()]};
     this.draining=true;
-    const result=this.prepareBridgeRestart(key,ops,afterResponse);
+    const result=this.prepareBridgeRestart(key,ops,afterResponse,update);
     this.bridgeRestart={key,result};
     return result;
   }
-  private async prepareBridgeRestart(key:string|undefined,ops:BridgeRestartOps,afterResponse:(run:()=>void)=>void):Promise<BridgeRestartResult>{
+  private async prepareBridgeRestart(key:string|undefined,ops:BridgeRestartOps,afterResponse:(run:()=>void)=>void,
+    update?:()=>Promise<UpdateResult>):Promise<RestartResult>{
     const tasks=[...this.live.values(),...this.mutations];
     for(const task of tasks)task.controller.abort();
     let forget:(()=>void)|undefined;
@@ -361,9 +376,15 @@ export class Jobs {
     };
     try{
       await Promise.allSettled(tasks.map(task=>task.done));
-      await ops.preflight();
-      const result:BridgeRestartResult={status:"restarting",scope:"bridge",pid:process.pid,preflight:"passed",
-        message:"桥接预检通过，正在重启主进程，请等待数秒后调用 codex_start 验证。"};
+      let result:RestartResult;
+      if(update){
+        result=await update();
+        if(result.status!=="restarting"){undo();return result;}
+      }else{
+        await ops.preflight();
+        result={status:"restarting",scope:"bridge",pid:process.pid,preflight:"passed",
+          message:"桥接预检通过，正在重启主进程，请等待数秒后调用 codex_start 验证。"};
+      }
       if(key)forget=ops.remember?.(key,result);
       afterResponse(()=>{void Promise.resolve().then(ops.launch).catch(error=>{
         try{undo();}finally{console.error("Bridge restart helper did not start.",error instanceof Error?error.name:"Error");}
@@ -376,6 +397,7 @@ export class Jobs {
   }
   async shutdown(){
     this.stopping=true;
+    await this.bridgeRestart?.result.catch(()=>{});
     const tasks=[...this.live.values(),...this.mutations];
     for(const task of tasks)task.controller.abort();
     await Promise.allSettled(tasks.map(task=>task.done));
@@ -384,11 +406,12 @@ export class Jobs {
 }
 
 export type BridgeRestartResult={status:"restarting";scope:"bridge";pid:number;preflight:"passed";message:string};
+export type RestartResult=BridgeRestartResult|UpdateResult;
 export interface BridgeRestartOps {
   preflight():Promise<void>;
   launch():void|Promise<void>;
-  accepted?(key:string):BridgeRestartResult|undefined;
-  remember?(key:string,result:BridgeRestartResult):()=>void;
+  accepted?(key:string):RestartResult|undefined;
+  remember?(key:string,result:RestartResult):()=>void;
 }
 export class BridgePreflightError extends Error {
   constructor(readonly reason:string){super("BRIDGE_PREFLIGHT_FAILED");}

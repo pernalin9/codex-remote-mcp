@@ -46,6 +46,8 @@ function runtimeFixture(t) {
   }
   const repos = path.join(config,"repos.json");
   fs.writeFileSync(repos,JSON.stringify({Fallback:fallback,Target:{path:target,aliases:["alias"]}}));
+  fs.copyFileSync(new URL("../package.json",import.meta.url),path.join(f.home,"package.json"));
+  fs.copyFileSync(new URL("../config/profiles.default.json",import.meta.url),path.join(config,"profiles.default.json"));
   fs.writeFileSync(path.join(config,"profiles.json"),JSON.stringify({
     default:{model:"fixture",reasoningEffort:"low"},coding:{model:"fixture",reasoningEffort:"low"}
   }));
@@ -582,7 +584,7 @@ test("deployment examples use port 9088 and the five recommended profiles",()=>{
   const example=name=>fs.readFileSync(new URL("../"+name,import.meta.url),"utf8");
   assert.match(example(".env.example"),/^PORT=9088$/m);
   assert.match(example("deploy/cloudflared-config.example.yml"),/^\s+service: http:\/\/127\.0\.0\.1:9088$/m);
-  const profiles=JSON.parse(example("config/profiles.example.json"));
+  const profiles=JSON.parse(example("config/profiles.default.json"));
   assert.deepEqual(Object.fromEntries(Object.entries(profiles).map(([name,profile])=>[name,profile.reasoningEffort])),{
     default:"medium",coding:"medium",probe:"medium",review:"high",deep_review:"xhigh"
   });
@@ -699,11 +701,11 @@ test("outline passes the app-server cursor and full history preserves the offset
   assert.equal(pages[2],"A".repeat(8000)+"\n\n");
 });
 
-async function mcpFixture(f,review,start=async()=>({}),ops,full=true){
+async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater){
   const {createApp}=await f.module("mcp");
   const db=new DatabaseSync(path.join(f.home,full?"api.sqlite":"api-legacy.sqlite"));
   const base="https://fixture.example", access=randomUUID(), grantId=randomUUID();
-  const app=createApp(db,base,review,start,async()=>({}),{},ops);
+  const app=createApp(db,base,review,start,async()=>({}),{},ops,updater);
   db.prepare("INSERT INTO grants VALUES(?,?,?,?)")
     .run(grantId,"client",null,Math.floor(Date.now()/1000)+60);
   if(full)db.prepare("INSERT INTO m1_grants VALUES(?)").run(grantId);
@@ -741,6 +743,7 @@ test("MCP describes every parameter and caps submit and result waits independent
     for(const [key,property] of Object.entries(inputSchema.properties))assert.ok(property.description,name+"."+key);
   }
   const schema=name=>tools.find(tool=>tool.name===name).inputSchema.properties;
+  assert.deepEqual(schema("codex_restart_server").scope.enum,["codex","bridge","update"]);
   assert.equal(schema("codex_review").wait_seconds.maximum,25);
   assert.equal(schema("codex_execute").wait_seconds.maximum,25);
   assert.equal(schema("codex_get_result").wait_seconds.maximum,50);
@@ -935,6 +938,13 @@ test("compiled preflight reloads .env and keeps the configured data directory is
   const ops=bridgeRestartOperations(f.tempData);
   await assert.rejects(ops.preflight(),{message:"BRIDGE_PREFLIGHT_FAILED",reason:"Bridge configuration validation failed."});
   fs.writeFileSync(envFile,"PUBLIC_BASE_URL=https://new.example\nPORT=19224\nDEFAULT_REPO=Target\n");
+  const profileFile=path.join(f.home,"config","profiles.json");
+  const full=fs.readFileSync(path.join(f.home,"config","profiles.default.json"),"utf8");
+  fs.writeFileSync(profileFile,full);
+  await ops.preflight();
+  assert.equal(fs.readFileSync(profileFile,"utf8"),full);
+  assert.equal(fs.existsSync(profileFile+".bak"),false);
+  fs.unlinkSync(profileFile);
   await ops.preflight();
   assert.equal(fs.existsSync(f.tempData),false);
   assert.ok(fs.readFileSync(f.log,"utf8").includes('"method":"model/list"'));
@@ -943,7 +953,7 @@ test("compiled preflight reloads .env and keeps the configured data directory is
 test("ctl manages its verified fixture and issues codes only through the private control channel",async t=>{
   const f=runtimeFixture(t);
   const data=path.join(f.home,"managed");
-  const env={...process.env,CODEX_BRIDGE_DATA_DIR:data,PORT:"0",CODEX_EXE:process.execPath,
+  const env={...process.env,AUTO_UPDATE_ENABLED:"false",UPDATE_NOTIFY_ENABLED:"false",CODEX_BRIDGE_DATA_DIR:data,PORT:"0",CODEX_EXE:process.execPath,
     PUBLIC_BASE_URL:"https://fixture.example"};
   for(const key of Object.keys(env))if(/^(OAUTH_STATIC_|DEFAULT_REPO$)/i.test(key))delete env[key];
   const envFile=path.join(f.home,".env");
@@ -1129,7 +1139,7 @@ test("startup uses project .env and a data directory lock prevents a second reco
   fs.writeFileSync(path.join(f.home,".env"),"CODEX_BRIDGE_DATA_DIR="+JSON.stringify(data.replaceAll("\\","/"))+"\n");
   fs.writeFileSync(path.join(f.target,".env"),"CODEX_BRIDGE_DATA_DIR="+JSON.stringify(conflicting.replaceAll("\\","/"))+"\n");
   const launch=()=>{
-    const env={...process.env,CODEX_EXE:process.execPath,PORT:"0",PUBLIC_BASE_URL:"https://fixture.example"};
+    const env={...process.env,AUTO_UPDATE_ENABLED:"false",UPDATE_NOTIFY_ENABLED:"false",CODEX_EXE:process.execPath,PORT:"0",PUBLIC_BASE_URL:"https://fixture.example"};
     for(const key of Object.keys(env)){
       if(/^(CODEX_BRIDGE_DATA_DIR|OAUTH_STATIC_)/i.test(key))delete env[key];
     }
@@ -1144,8 +1154,13 @@ test("startup uses project .env and a data directory lock prevents a second reco
     });
     return {child,closed,stdout:()=>stdout,stderr:()=>stderr};
   };
+  const profileFile=path.join(f.home,"config","profiles.json");
+  const full=fs.readFileSync(path.join(f.home,"config","profiles.default.json"),"utf8");
+  fs.writeFileSync(profileFile,full);
   const first=launch();
   await eventually(()=>first.stdout().includes("Listening at"));
+  assert.equal(fs.existsSync(profileFile),false);
+  assert.equal(fs.readFileSync(profileFile+".bak","utf8"),full);
   assert.equal(fs.existsSync(conflicting),false);
   if(process.platform!=="win32"){
     assert.equal(fs.statSync(data).mode&0o777,0o700);
@@ -1171,20 +1186,28 @@ test("startup uses project .env and a data directory lock prevents a second reco
   await replacement.closed;
 });
 
-test("POSIX app-server shutdown times out and signals its owned process group",{
-  skip:process.platform==="win32",timeout:10000
+test("app-server shutdown times out and stops its owned process tree",{
+  timeout:15000
 },async t=>{
   const f=fixture(t);
   const {withAppServer}=await import("../dist/stdio.js");
   fs.writeFileSync(path.join(f.home,"app-server"),String.raw`
     import {spawn} from "node:child_process";
     import {writeFileSync} from "node:fs";
+    writeFileSync("parent-pid",String(process.pid));
     process.on("SIGTERM",()=>writeFileSync("parent-term",""));
-    spawn(process.execPath,["-e",'process.on("SIGTERM",()=>require("node:fs").writeFileSync("child-term","")); setInterval(()=>{},500);']);
+    spawn(process.execPath,["-e",'require("node:fs").writeFileSync("child-pid",String(process.pid)); process.on("SIGTERM",()=>require("node:fs").writeFileSync("child-term","")); setInterval(()=>{},500);']);
     setInterval(()=>{},500);
   `);
   await assert.rejects(withAppServer(process.execPath,f.home,undefined,700,()=>assert.fail("No initialize response expected")),
     /APP_SERVER_TIMEOUT/);
+  if(process.platform==="win32"){
+    for(const file of ["parent-pid","child-pid"]){
+      const pid=Number(fs.readFileSync(path.join(f.home,file),"utf8"));
+      assert.throws(()=>process.kill(pid,0),{code:"ESRCH"});
+    }
+    return;
+  }
   assert.ok(fs.existsSync(path.join(f.home,"parent-term")));
   assert.ok(fs.existsSync(path.join(f.home,"child-term")));
 });
@@ -1295,4 +1318,36 @@ projectless_workspace_root = '${root}'
   assert.equal((await start({include_rules:false})).recent_threads.some(x=>x.repo==="无项目"),false);
   await assert.rejects(getProject({repo:"无项目",thread_id:threadId}),/UNKNOWN_REPO/);
   await assert.rejects(manage.fork({repo:"无项目",thread_id:threadId,last_turn_id:"new",title:"no"}),/UNKNOWN_REPO/);
+});
+
+test("MCP update scope rejects busy work, drains on force and returns version metadata",async t=>{
+  const f=runtimeFixture(t);
+  const {Updater,updateResult}=await f.module("updater");
+  let installs=0,preflights=0,launches=0;
+  const ops={preflight:async()=>{preflights++;},launch:()=>{launches++;}};
+  const updater=new Updater(undefined,async(_,preflight)=>{
+    installs++;
+    await preflight();
+    return updateResult("restarting","fixture",{version:"0.8.0",schemaVersion:3});
+  });
+  const review=async(_,signal)=>new Promise((_,reject)=>{
+    signal.addEventListener("abort",()=>reject(Error("APP_SERVER_CANCELLED")));
+  });
+  const rpc=await mcpFixture(f,review,undefined,ops,true,updater);
+  const call=async(name,args)=>{
+    const {result}=await rpc("tools/call",{name,arguments:args});
+    return JSON.parse(result.content[0].text);
+  };
+  const job=await call("codex_review",{repo:"Target",prompt:"hold",wait_seconds:0});
+  const update=force=>call("codex_restart_server",{scope:"update",force,idempotency_key:"key"});
+  const busy=await update(false);
+  assert.equal(busy.status,"busy");
+  assert.deepEqual(busy.job_ids,[job.job_id]);
+  assert.equal(installs,0);
+  assert.deepEqual(await update(true),{status:"restarting",scope:"update",from_version:"0.7.0",
+    to_version:"0.8.0",requires_schema_sync:true,message:"fixture"});
+  await eventually(()=>launches===1);
+  assert.equal(installs,1);
+  assert.equal(preflights,1);
+  assert.equal((await call("codex_get_result",{job_id:job.job_id})).status,"interrupted");
 });

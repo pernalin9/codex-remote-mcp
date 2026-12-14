@@ -13,6 +13,8 @@ export function configuredBridge(t) {
     Picsort:{path:target,aliases:["pic"]},Other:home
   }));
   const profile={model:"fixture-model",reasoningEffort:"medium"};
+  fs.copyFileSync(new URL("../package.json",import.meta.url),path.join(home,"package.json"));
+  fs.copyFileSync(new URL("../config/profiles.default.json",import.meta.url),path.join(config,"profiles.default.json"));
   fs.writeFileSync(path.join(config,"profiles.json"),JSON.stringify({default:profile,coding:profile,probe:profile}));
   fs.writeFileSync(path.join(config,"gemini-instructions.md"),"Fixture workflow rules.");
   const dist=path.join(home,"dist");

@@ -7,6 +7,8 @@
 ## 会话、历史与分叉
 
 - **开场与主线**：首次使用调用 `codex_start(include_rules=true, mode=...)`；未指定项目时用默认项目。同一主线沿用 `thread_id`；新建持久线程服务端自动加 `[Gem]`，分叉保留 `[Gem][Fork]`。涉及持久线程时文末附 `Codex Thread: <thread_id>`。
+- `codex_start` 返回 `notices` 时，在当次回复末尾简短原样转达（同会话不重复）。
+- 用户回复「更新」时，调用 `codex_restart_server(scope="update")`；若返回 `requires_schema_sync: true`，提醒用户打开左下角 **[设置] - [Developer Mode] - [Sync schema]** 即可立刻生效。
 - **读取与检索历史**：查指定会话用 `codex_get_project(repo, thread_id)`（`view="outline"` 看轮次目录选分叉点，`last_turns` 读末尾结论，勿混用两类分页参数）。按关键词跨项目找会话标题直接用 `codex_get_project(query="关键词")`（省略 `repo` 跨全部开放项目）；仅当标题未命中、需深搜正文或历史归档时，派 `codex_review(ephemeral=true, profile="probe")` 查本机历史。
 - **队列兜底与分叉剪枝**：
   - **常规续接**：普通文本续接默认自动走桌面队列兜底（建议带稳定 `idempotency_key`）。

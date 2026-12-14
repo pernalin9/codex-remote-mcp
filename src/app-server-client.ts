@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { RpcError, withAppServer, withTurnServer, type Rpc } from "./stdio.js";
-import { profiles } from "./config.js";
+import { resolveModel,type Selection } from "./models.js";
 import { desktopQueue, turnText } from "./desktop-queue.js";
 import { resolveProjectPath, exposedDirectory, directoryKey, fullAccessProjects, isProjectlessDirectory, isProjectlessRepo, projectlessThreadDirectory, diskPathKey } from "./projects.js";
 import { sandboxTempDirectory } from "./runtime.js";
@@ -20,6 +20,7 @@ export interface Review {
   title?:string;
   repo?:string;
   profile?:string;
+  selection?:Selection;
   mode?:"review"|"execute";
   model_override?:string;
   reasoning_effort?:"low"|"medium"|"high"|"xhigh";
@@ -42,6 +43,7 @@ export interface Review {
 }
 interface Result { turn_id?:string; cwd?:string; model_used?:string; thread_id: string; title?: string; final_response: string; truncated: boolean }
 export type Reviewer = ((input: Review, signal?: AbortSignal) => Promise<Result>) & {
+  select?:(cwd:string,input:Review,signal:AbortSignal)=>Promise<Selection>;
   queue?:ReturnType<typeof desktopQueue>;
   resolveThreadRoot?:(cwd:string,threadId:string,explicitRepo:boolean,projectless?:boolean)=>Promise<string>;
   authorizeFullAccess?:(cwd:string,threadId:string|null,explicitRepo:boolean)=>Promise<string>;
@@ -65,6 +67,7 @@ export function createReviewer(executable: string): Reviewer {
   const resolveThreadRoot:NonNullable<Reviewer["resolveThreadRoot"]>=(cwd,threadId,explicitRepo,projectless)=>
     withAppServer(executable,cwd,undefined,10000,rpc=>readThreadRoot(rpc,threadId,explicitRepo?cwd:undefined,projectless));
   run.resolveThreadRoot=resolveThreadRoot;
+  run.select=(cwd,input,signal)=>resolveModel(executable,cwd,input,signal);
   run.queue=desktopQueue(executable);
   run.authorizeFullAccess=async(cwd,threadId,explicitRepo)=>{
     const actual=threadId ? await resolveThreadRoot(cwd,threadId,explicitRepo) : cwd;
@@ -92,10 +95,7 @@ async function readThreadRoot(rpc:Rpc,threadId:string,selected?:string,projectle
 }
 
 async function review(executable: string, cwd: string, input: Review, signal?: AbortSignal): Promise<Result> {
-  const config = profiles();
-  const key = input.profile ?? "default";
-  if (!Object.hasOwn(config,key)) throw new ReviewError("UNKNOWN_PROFILE");
-  const model=input.model_override??config[key].model, effort=input.reasoning_effort??config[key].reasoningEffort;
+  const {model,reasoningEffort:effort}=input.selection??await resolveModel(executable,cwd,input,signal);
   const write=input.mode==="execute";
   let autoReview=write || input.autoReview===true;
   const full=write && input.full_access===true;

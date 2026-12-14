@@ -1,0 +1,50 @@
+{
+  "default": {
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "medium",
+    "fallbacks": [
+      { "model": "gpt-6.2-astra", "reasoningEffort": "medium" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "medium" }
+    ]
+  },
+  "coding": {
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "medium",
+    "fallbacks": [
+      { "model": "gpt-6.2-astra", "reasoningEffort": "medium" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "medium" }
+    ]
+  },
+  "probe": {
+    "model": "gpt-6.1-terra",
+    "reasoningEffort": "medium",
+    "fallbacks": [
+      { "model": "gpt-5.4-mini", "reasoningEffort": "medium" },
+      { "model": "gpt-6.3-astra", "reasoningEffort": "medium" },
+      { "model": "gpt-6.2-astra", "reasoningEffort": "medium" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "medium" }
+    ]
+  },
+  "review": {
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "high",
+    "fallbacks": [
+      { "model": "gpt-6.2-astra", "reasoningEffort": "high" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "high" },
+      { "model": "gpt-6.2-astra", "reasoningEffort": "medium" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "medium" }
+    ]
+  },
+  "deep_review": {
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh",
+    "fallbacks": [
+      { "model": "gpt-6.2-astra", "reasoningEffort": "xhigh" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "xhigh" },
+      { "model": "gpt-6.2-astra", "reasoningEffort": "high" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "high" },
+      { "model": "gpt-6.2-astra", "reasoningEffort": "medium" },
+      { "model": "gpt-6.1-sol", "reasoningEffort": "medium" }
+    ]
+  }
+}

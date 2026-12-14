@@ -8,6 +8,15 @@ export const projectRoot = fileURLToPath(new URL("../",import.meta.url));
 export const envFile = path.join(projectRoot,".env");
 const envFileKeys = new Set<string>();
 
+export function updateSettings(env:NodeJS.ProcessEnv=process.env) {
+  const enabled=(value?:string)=>!/^(false|0|no|off)$/i.test(value?.trim()??"");
+  return {
+    notify:enabled(env.UPDATE_NOTIFY_ENABLED),
+    auto:enabled(env.AUTO_UPDATE_ENABLED),
+    url:env.UPDATE_MANIFEST_URL || "https://github.com/pernalin9/codex-remote-mcp/releases/latest/download/release-manifest.json"
+  };
+}
+
 export function loadBridgeEnv() {
   try {
     const inherited = new Set(Object.keys(process.env));

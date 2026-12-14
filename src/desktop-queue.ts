@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {diskPathKey,exposedDirectory,isProjectlessDirectory,projectlessThreadDirectory} from "./projects.js";
-import {profiles} from "./config.js";
+import {resolveModel} from "./models.js";
 import {RpcError, withAppServer, type Rpc} from "./stdio.js";
 import type {Review} from "./app-server-client.js";
 import type {ThreadReadResponse} from "./generated/app-server-schema/v2/ThreadReadResponse";
@@ -156,7 +156,7 @@ export function desktopQueue(exe:string){
   return {
     async submit(input:Review,cwd:string,id:string,signal:AbortSignal,callbacks:Callbacks){
       const threadId=input.thread_id!;
-      const profile=profiles()[input.profile??"default"];
+      const profile=input.selection??await resolveModel(exe,cwd,input,signal);
       return withAppServer(exe,cwd,signal,15_000,async rpc=>{
         const {thread}=await rpc.request<ThreadReadResponse>("thread/read",{threadId,includeTurns:false});
         if(thread.id!==threadId || !exposedDirectory(thread.cwd,cwd))throw Error("THREAD_PROJECT_MISMATCH");

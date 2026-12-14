@@ -3,6 +3,8 @@ dist/
 .env
 config/repos.json
 config/profiles.json
+config/profiles.json.bak
+config/profiles.json.*.bak
 config/user-instructions.md
 *.sqlite*
 *.log

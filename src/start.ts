@@ -1,3 +1,4 @@
+import {modelCatalog,selectModel,type Selection} from "./models.js";
 import path from "node:path";
 import { realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
@@ -191,7 +192,7 @@ export function createGetProject(executable:string) {
   };
 }
 export type ProjectTool = ReturnType<typeof createGetProject>;
-export function createStart(executable:string) {
+export function createStart(executable:string,notices:()=>{code:string;message:string}[]=()=>[]) {
   return async (input:StartInput,signal?:AbortSignal) => {
     const catalog=projectCatalog();
     const {projects,byName,warning}=catalog;
@@ -199,10 +200,13 @@ export function createStart(executable:string) {
     const selected = input.repo === undefined ? undefined : byName.get(repoLabel(input.repo));
     if (input.repo !== undefined && !selected && !projectless) throw new Error("UNKNOWN_REPO");
     const mode:RuleMode = input.mode ?? "chat";
+    const config=profiles(),pending=notices();
+    let models:Awaited<ReturnType<typeof modelCatalog>>=[];
     const result = {
+      ...(pending.length ? {notices:pending} : {}),
       ...(input.include_rules === false ? {} : {mode,workflow_rules:rules(mode)}),
       repos:projects.map(({name,aliases,note})=>({name,aliases,note})),
-      profiles:profiles(),
+      profiles:{} as Record<string,Selection>,
       recent_threads:[] as Summary[],
       runtime:{
         cli_version:null as string|null,app_server:"unavailable",
@@ -216,15 +220,17 @@ export function createStart(executable:string) {
     try {
       await withAppServer(executable,process.cwd(),signal,10000,async({request})=>{
         result.runtime.app_server="reachable";
+        const listing=modelCatalog(executable,process.cwd(),signal,{request});
         const account = request<GetAccountResponse>("account/read",{refreshToken:false}).then(({account:a})=>{
           result.runtime.account=a ? {type:a.type,...(a.type==="chatgpt"?{plan:a.planType}:{})} : {type:"signed_out"};
         }).catch(()=>{result.warnings.push("ACCOUNT_UNAVAILABLE");});
-        result.recent_threads=await recentThreads({request},projectless ? [] : selected ? [selected] : projects,input.repo ? 10 : 5,catalog,!selected)
+        const threads=recentThreads({request},projectless ? [] : selected ? [selected] : projects,input.repo ? 10 : 5,catalog,!selected)
           .catch(()=>{result.warnings.push("THREAD_LIST_UNAVAILABLE");return [];});
-        await account;
+        [models,result.recent_threads]=await Promise.all([listing,threads,account]);
       });
     } catch {result.warnings.push("APP_SERVER_UNAVAILABLE");}
     await version;
+    result.profiles=Object.fromEntries(Object.entries(config).map(([name,profile])=>[name,selectModel(profile,models)]));
     return result;
   };
 }

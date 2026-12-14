@@ -63,8 +63,13 @@ async function rpcCall(origin, token, method, params) {
   return payload.result;
 }
 
-test("mode-sliced workflow rules preserve unmarked text and slice chat/task/local cleanly", async () => {
-  const { sliceByMode, readWorkflowRules } = await import("../dist/config.js");
+test("mode-sliced workflow rules preserve unmarked text and slice chat/task/local cleanly", async t => {
+  const fixture=configuredBridge(t);
+  const {projectRoot}=await fixture("runtime");
+  const config=path.join(projectRoot,"config");
+  fs.copyFileSync(new URL("../config/gemini-instructions.md",import.meta.url),path.join(config,"gemini-instructions.md"));
+  fs.copyFileSync(new URL("../config/user-instructions.example.md",import.meta.url),path.join(config,"user-instructions.md"));
+  const { sliceByMode, readWorkflowRules } = await fixture("config");
   assert.equal(sliceByMode("plain\r\ntext", "local"), "plain\r\ntext");
   const sample = "CORE\n<!-- @mode: chat -->\nCHAT_ONLY\n<!-- @mode: end -->\n<!-- @mode: task,local -->\nTASK_LOCAL\n<!-- @mode: end -->";
   assert.ok(sliceByMode(sample, "chat").includes("CHAT_ONLY"));
@@ -76,6 +81,8 @@ test("mode-sliced workflow rules preserve unmarked text and slice chat/task/loca
     const { text } = readWorkflowRules(mode);
     assert.ok(text.includes("项目正在跑任务 A，可能存在冲突风险，要并发执行吗？"));
     assert.ok(text.includes("[本回答已经与codex合作review]"), mode + " keeps review badge");
+    assert.ok(text.includes("同会话不重复"));
+    assert.ok(text.includes('codex_restart_server(scope="update")'));
     assert.ok([...text].length <= 10000);
   }
   assert.ok(readWorkflowRules("chat").text.includes("Chat 模式"));

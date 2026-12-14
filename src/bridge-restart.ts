@@ -7,7 +7,7 @@ import {createInterface} from "node:readline";
 import {setTimeout as delay} from "node:timers/promises";
 import {profiles,readWorkflowRules} from "./config.js";
 import {bridgeHealth,callInstance,verifiedInstance} from "./instance.js";
-import {BridgePreflightError,type BridgeRestartOps,type BridgeRestartResult} from "./jobs.js";
+import {BridgePreflightError,type BridgeRestartOps,type RestartResult} from "./jobs.js";
 import {checkProjectDirectories,fullAccessProjects,resolveProjectPath} from "./projects.js";
 import {bridgeChildEnv,projectRoot,sandboxTempDirectory} from "./runtime.js";
 import {withAppServer} from "./stdio.js";
@@ -23,7 +23,7 @@ type Stage=keyof typeof stageNames;
 export async function checkPreflight(executable:string,signal:AbortSignal) {
   console.info("config");
   readWorkflowRules();
-  profiles();
+  profiles(); // Validates the built-ins even when no optional overrides exist.
   const cwd=await resolveProjectPath();
   if(checkProjectDirectories().level==="FAIL")throw new Error("Invalid preflight project catalog.");
   fullAccessProjects();
@@ -88,7 +88,7 @@ export function bridgeRestartOperations(data:string):BridgeRestartOps {
   return {
     preflight,
     accepted(key){
-      try{return JSON.parse(readFileSync(receipt(key),"utf8")) as BridgeRestartResult;}
+      try{return JSON.parse(readFileSync(receipt(key),"utf8")) as RestartResult;}
       catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;}
     },
     remember(key,result){
