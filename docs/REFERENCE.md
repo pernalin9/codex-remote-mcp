@@ -79,25 +79,28 @@
 ## 四、文件与多模态边界
 
 - **多模态展示与双向流转（v0.6.0+）**：远程模式提供 `repo_preview`（生成 12 位短码持久动态预览页 `/v/:id` 与 Range 原始流 `/f/:id/:idx`，支持图片缩放/双图对比、内置 `pdfjs-dist` PDF 渲染、音视频播放、CSV/Markdown 预览、Office 下载卡与文件缺失占位降级）及 `repo_upload_url`（15 分钟一次性预授权 `PUT` / 单文件 `multipart` 回传通道，默认落 `.ai-handoff/uploads/`，显式路径默认 `overwrite=false` 并拦截可执行后缀）。Codex 回复中声明 `[[PREVIEW_FILE: relative/path | 说明]]` 会随任务结果自动生成预览。
-- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 10 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具。
+- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 7 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具。
 - **本地纯文本读取**：`repo_read_file` 仅读取纯文本（支持 UTF-8 与 UTF-16 BOM，自动拦截二进制/PDF 防止乱码灌上下文）；仓库内图片可通过 `local_images` 参数交由 Codex 本地识图。
 - **目录浏览与续读**：`repo_list_files` 按层返回目录项，支持普通文件硬链接及 `Samples~` 等名称。`repo_read_file` 的 `truncated` 表示达到字符、响应字节或搜索命中上限。`has_more=true` 时可将 `next_start_line` 作为下一次的 `start_line`。按行读取尽量返回完整行，单行超出一页容量时只返回该行开头，游标指向下一行。
+- **目录筛选**：默认跳过 `node_modules`、`dist`、`build`、`out`、`target`、`.next`、`coverage`、`__pycache__`、`generated`。用 `subdir="src/generated"` 可显式进入生成目录，`node_modules` 和敏感路径始终禁止列举。`exclude` 最多 20 项，按名称或仓库相对路径前缀排除，例如 `["vendor", "src/legacy/"]`。以上匹配均忽略大小写。
+- **检索与附件**：单文件用 `repo_read_file(search_query=...)`，不连续片段以独立的 `---` 行分隔。跨文件调用链用 `codex_review(ephemeral=true, profile="probe")`。`ATTACH_FILE` 与 `PREVIEW_FILE` 先按项目根目录解析。仅当路径不存在时尝试一层普通子目录，跳过敏感和默认排除目录。唯一命中时返回完整相对路径，重名时请显式指定子目录。
 - **交接文件更新**：`repo_write_file` 接受完整 `content` 或顺序执行的 `edits: [{old_text, new_text}]`，最终文件最多 1 MiB。局部更新要求已有 UTF-8 文件、`overwrite=true`，且每项原文恰好命中一次。可传最近读取的 `sha256` 作为 `expected_sha256`，摘要冲突返回 `sha256_mismatch`，目标缺失返回 `not_found`。Codex 写任务运行期间仍可保存交接草稿。
 
 ---
 
-## 五、工具能力一览（远程 15 个 / 本地直连 10 个）
+## 五、工具能力一览（远程 12 个 / 本地直连 7 个）
 
 | 工具 | 用途 |
 |---|---|
-| `codex_start` | 开场入口：按 `mode`（`chat` / `task` / `local`）返回热加载规则、项目列表、模型档位、最近会话与运行状态 |
-| `codex_get_project` | 查看指定项目详情与会话列表，支持传 `query` 跨项目按标题搜索会话；传 `thread_id` 只读会话正文（`outline` / `last_turns`） |
-| `codex_fork` / `codex_rename_thread` | 遇桌面端占用（`THREAD_BUSY`）或需剪枝时从指定已完成轮次创建持久分支（`[Gem][Fork]`） / 重命名会话 |
+| `codex_start` | 按 `mode` 加载规则、项目、档位和运行状态，空别名和备注省略。传 `repo, limit` 仅查项目，传 `query` 搜索标题，传 `repo, thread_id` 读取历史（`view="outline"` 查轮次目录，`last_turns` 读最近正文） |
+| `codex_thread` | 传 `repo, thread_id, title` 和 `action="rename"` 重命名。用 `action="fork"` 并传已完成的 `last_turn_id`，创建包含该轮的持久分支。标题最多 120 字符 |
 | `codex_review` / `codex_execute` | 发起只读评审（支持 `ephemeral=true` 临时探针） / 仓库写任务；支持 `local_images` 本地识图与按需开启 `network_access`。已获授权的白名单项目可对单次执行传 `full_access=true` |
-| `codex_get_result` / `codex_list_jobs` | 轮询任务进度（支持最长 50s 等待、返回 `steps_completed`、`latest_note`、`shared_preview` 与长正文 `next_offset` 续读） / 按项目或线程查询任务清单 |
+| `codex_get_result` | 传 `job_id` 轮询，正文用 `next_offset` 续读。省略 `job_id` 列出最近任务，可按 `repo`、`thread_id` 筛选，`limit` 默认 10，范围 1–30 |
 | `codex_cancel_task` / `codex_restart_server` | 中止指定运行中任务 / 默认重置 Codex `app-server`。传 `scope="bridge"` 会排空任务并隔离预检，发送受理响应后才重启桥接并重载 `.env`。传 `scope="update"` 检查 Release 并执行原地升级 |
 | `repo_list_files` / `repo_read_file` / `repo_write_file` | 仅远程暴露：安全枚举目录 / 按行或关键词读纯文本 / 在 `.ai-handoff/` 内原子写入交接文件 |
 | `repo_preview` / `repo_upload_url` | 仅远程暴露：创建 12 位短码持久多媒体预览与原始流链接 / 签发 15 分钟一次性文件回传 URL |
+
+`codex_review`、`codex_execute` 和按 ID 查询的 `codex_get_result` 默认等待 30 秒，`wait_seconds` 可设为 0–50，0 立即返回。提交和终态返回完整元数据。运行态轮询保留任务 ID、状态、阶段、耗时、最近活动时间及可用的步数和线程 ID。`latest_note` 只在内容变化时重发。取消用独立的 `codex_cancel_task(job_id=...)`。
 
 仅 `codex_execute` 接受布尔参数 `allow_parallel`，默认 `false`。提交时及确定真实工作目录时都会检查同仓全部运行中的写任务，包括已授权并发的任务。冲突时返回 `error: "REPO_BUSY"` 和 `running_writers` 数组，每项为 `{job_id, thread_id, title, phase, elapsed_ms}`。线程未确定时 `thread_id` 为 `null`。标题最多 36 个字符，优先使用显式标题、分叉标题或已有线程名，缺省时取提示词首行摘要。若已分配任务 ID，失败结果也包含该数组。
 
@@ -112,4 +115,4 @@
 - 服务仅监听回环地址 `127.0.0.1`，公网走 HTTPS 与 OAuth 2.1（PKCE）。本机控制通道为当前授权请求签发 8 位短码，最长有效五分钟，五次输错后需要重新生成，成功即作废。SQLite 仅保存令牌哈希。
 - 桥接直接发起的轮次按评审或执行显式下发模型、推理强度和沙箱策略，沙箱默认断网，可按轮开启。桌面队列续接沿用桌面会话设置。
 - 普通执行使用桥接数据目录下的 `sandbox-tmp`。启用 `full_access=true` 的执行以桥接进程账户权限运行，终端也具有该账户的网络权限。桥接直接发起的评审使用只读沙箱，完整授权连接可由 Auto Review 审批单条沙箱外操作，旧版只读连接禁用审批。
-- 敏感路径（`.git`、`.env*`、私钥/证书、密码文件、`.codex/auth.json`）在目录枚举、文本读取、交接文件写入、附件展开与图片校验中均默认拦截。
+- 敏感路径（`.git`、`.env*`、私钥/证书、密码文件、`.codex/auth.json`）在目录枚举、文本读取、交接文件写入、附件展开与图片校验中均默认拦截。以 `.example`、`.sample`、`.template` 结尾的路径段仅豁免自身的敏感名称检查。例如 `.env.example`、`cert.pem.example` 可读，`.git/.env.example` 和 `.codex/auth.json` 仍被拦截。

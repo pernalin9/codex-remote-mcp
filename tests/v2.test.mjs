@@ -744,11 +744,11 @@ test("outline passes the app-server cursor and full history preserves the offset
   assert.equal(pages[2],"A".repeat(8000)+"\n\n");
 });
 
-async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater){
+async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater,manage={},getProject=async()=>({})){
   const {createApp}=await f.module("mcp");
   const db=new DatabaseSync(path.join(f.home,full?"api.sqlite":"api-legacy.sqlite"));
   const base="https://fixture.example", access=randomUUID(), grantId=randomUUID();
-  const app=createApp(db,base,review,start,async()=>({}),{},ops,updater);
+  const app=createApp(db,base,review,start,getProject,manage,ops,updater);
   db.prepare("INSERT INTO grants VALUES(?,?,?,?)")
     .run(grantId,"client",null,Math.floor(Date.now()/1000)+60);
   if(full)db.prepare("INSERT INTO m1_grants VALUES(?)").run(grantId);
@@ -775,17 +775,68 @@ async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater){
   return rpc;
 }
 
+test("start keeps repo-only opening separate from project list, title search and history",async t=>{
+  const f=runtimeFixture(t);
+  const opening=async input=>({mode:input.mode,repos:[]});
+  const {createGetProject}=await f.module("start");
+  const rpc=await mcpFixture(f,async()=>{},opening,undefined,true,undefined,{},createGetProject(process.execPath));
+  const call=async args=>{
+    const {result}=await rpc("tools/call",{name:"codex_start",arguments:args});
+    return JSON.parse(result.content[0].text);
+  };
+  assert.equal((await call({repo:"alias"})).mode,"chat");
+  assert.equal((await call({repo:"alias",limit:5})).name,"Target");
+  assert.equal((await call({query:"match"})).query,"match");
+  const history={repo:"alias",thread_id:threadId};
+  assert.equal((await call({...history,view:"outline"})).next_cursor,"older");
+  assert.equal((await call({...history,last_turns:1})).anchor_turn_id,"new");
+  assert.equal((await call({thread_id:threadId})).error,"UNKNOWN_REPO");
+});
+
+test("MCP result lookup and filtered lists share a read-only tool; thread actions require full access",async t=>{
+  const f=runtimeFixture(t);
+  const actions=[];
+  const manage={
+    fork:async input=>{actions.push(input);return {thread_id:"child"};},
+    rename:async input=>{actions.push(input);return {title:input.title};}
+  };
+  const reviewer=async()=>({thread_id:threadId,final_response:"ok",truncated:false});
+  const connect=async full=>{
+    const rpc=await mcpFixture(f,reviewer,undefined,undefined,full,undefined,manage);
+    return async(name,args)=>JSON.parse((await rpc("tools/call",{name,arguments:args})).result.content[0].text);
+  };
+  const call=await connect(true);
+  const job=await call("codex_review",{repo:"Target",prompt:"test"});
+  assert.equal((await call("codex_get_result",{job_id:job.job_id})).final_response,"ok");
+  assert.equal((await call("codex_get_result",{}))[0].job_id,job.job_id);
+  assert.deepEqual(await call("codex_get_result",{repo:"Fallback"}),[]);
+  assert.deepEqual(await call("codex_get_result",{thread_id:randomUUID()}),[]);
+  assert.equal((await call("codex_get_result",{repo:"alias",thread_id:threadId,limit:1})).length,1);
+  const thread={repo:"Target",thread_id:threadId,title:"named"};
+  assert.deepEqual(await call("codex_thread",{action:"fork",...thread}),{error:"INVALID_FORK_REQUEST"});
+  const legacy=await connect(false);
+  assert.deepEqual(await legacy("codex_thread",{action:"rename",...thread}),{error:"RELINK_REQUIRED"});
+  assert.equal((await call("codex_thread",{action:"fork",...thread,last_turn_id:"anchor"})).thread_id,"child");
+  assert.equal((await call("codex_thread",{action:"rename",...thread})).title,"named");
+  assert.deepEqual(actions,[{...thread,last_turn_id:"anchor"},thread]);
+});
+
 test("MCP describes every parameter and aligns submit and result waits",async t=>{
   const f=runtimeFixture(t);
   const rpc=await mcpFixture(f,async()=>({thread_id:threadId,final_response:"ok",truncated:false}));
   const {result:{tools}}=await rpc("tools/list",{});
-  assert.equal(tools.length,15);
+  assert.equal(tools.length,12);
+  assert.ok(JSON.stringify(tools).length<15655);
   for(const {name,inputSchema} of tools){
     assert.equal(inputSchema.type,"object");
     assert.ok(Object.keys(inputSchema.properties).length);
     for(const [key,property] of Object.entries(inputSchema.properties))assert.ok(property.description,name+"."+key);
   }
   const schema=name=>tools.find(tool=>tool.name===name).inputSchema.properties;
+  assert.deepEqual(schema("codex_thread").action.enum,["fork","rename"]);
+  assert.equal(schema("codex_thread").title.maxLength,120);
+  const {minimum,maximum,default:count}=schema("codex_get_result").limit;
+  assert.deepEqual([minimum,maximum,count],[1,30,10]);
   assert.deepEqual(schema("codex_restart_server").scope.enum,["codex","bridge","update"]);
   for(const name of ["codex_review","codex_execute","codex_get_result"]){
     assert.equal(schema(name).wait_seconds.maximum,50);
@@ -985,8 +1036,8 @@ test("bridge restart preserves codex scope and rolls back preflight failure, the
   const duplicate=restart({scope:"bridge",force:true,idempotency_key:"retry"});
   for(const [name,args] of [
     ["codex_execute",{prompt:"new job"}],
-    ["codex_fork",{repo:"Target",thread_id:threadId,title:"child",last_turn_id:"old"}],
-    ["codex_rename_thread",{repo:"Target",thread_id:threadId,title:"name"}],
+    ["codex_thread",{action:"fork",repo:"Target",thread_id:threadId,title:"child",last_turn_id:"old"}],
+    ["codex_thread",{action:"rename",repo:"Target",thread_id:threadId,title:"name"}],
     ["repo_write_file",{repo:"Target",filename:"handoff.md",content:"test"}],
   ])assert.deepEqual(await call(name,args),{error:"SERVER_RESTARTING"});
   assert.equal(launches,0);

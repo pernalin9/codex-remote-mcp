@@ -112,10 +112,15 @@ test("M0 OAuth discovery, Google callbacks, client authentication, revocation an
     assert.equal(image.headers.get("content-type"),"image/png");
     assert.equal(Buffer.from(await image.arrayBuffer()).readUInt32BE(16),512);
     const tools = await rpc(origin,tokens.access_token,"tools/list",{});
-    assert.deepEqual(tools.tools.map(t=>t.name).sort(),["codex_cancel_task","codex_execute","codex_fork","codex_get_project","codex_get_result","codex_list_jobs","codex_rename_thread","codex_restart_server","codex_review","codex_start","repo_list_files","repo_preview","repo_read_file","repo_upload_url","repo_write_file"]);
-    for (const tool of tools.tools) assert.equal(tool.annotations.readOnlyHint,true,tool.name);
+    assert.deepEqual(tools.tools.map(t=>t.name).sort(),["codex_cancel_task","codex_execute","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread","repo_list_files","repo_preview","repo_read_file","repo_upload_url","repo_write_file"]);
+    for (const tool of tools.tools) assert.equal(tool.annotations.readOnlyHint,tool.name!=="codex_thread",tool.name);
+    const annotations=name=>tools.tools.find(t=>t.name===name).annotations;
+    assert.equal(annotations("codex_thread").destructiveHint,false);
+    assert.equal(annotations("codex_get_result").destructiveHint,false);
+    assert.equal(annotations("codex_cancel_task").destructiveHint,true);
     const opening = await rpc(origin,tokens.access_token,"tools/call",{name:"codex_start",arguments:{repo:"pic",include_rules:false}});
     assert.equal(opening.isError,undefined);
+    assert.deepEqual(opening.structuredContent.repos,[{name:"Picsort",aliases:["pic"]},{name:"Other"}]);
     assert.equal("workflow_rules" in opening.structuredContent,false);
     assert.equal(opening.structuredContent.profiles.probe.model,"fixture-model");
     assert.equal(opening.structuredContent.profiles.probe.reasoningEffort,"medium");
@@ -344,14 +349,15 @@ acceptance("BRIDGE_CANCEL_LIVE","cancellation interrupts and releases the thread
   try {
     let job=await tool("codex_review",{repo,profile:"probe",wait_seconds:0,title:"取消与续接验收",prompt:"请通过 shell 执行 Start-Sleep -Seconds 45，然后回答完成。"});
     const deadline=Date.now()+45000;
-    while(job.status==="running" && !job.thread_id && Date.now()<deadline)
+    while(job.status==="running" && (!job.thread_id || job.phase==="starting") && Date.now()<deadline)
       job=await tool("codex_get_result",{job_id:job.job_id,wait_seconds:1});
     assert.ok(job.thread_id);
-    const listed=await tool("codex_list_jobs",{repo});
+    const listed=await tool("codex_get_result",{repo});
     assert.ok(listed.some(j=>j.job_id===job.job_id && j.last_activity_at));
     let stopped=await tool("codex_cancel_task",{job_id:job.job_id});
     while(stopped.status==="running") stopped=await tool("codex_get_result",{job_id:job.job_id,wait_seconds:5});
     assert.equal(stopped.status,"interrupted");
+    assert.ok(stopped.turn_id);
     const {withAppServer}=await import("../dist/stdio.js");
     const read=()=>withAppServer(process.env.DIAG_EXE,process.cwd(),undefined,15000,async rpc=>{
       const r=await rpc.request("thread/read",{threadId:job.thread_id,includeTurns:true});
@@ -361,7 +367,7 @@ acceptance("BRIDGE_CANCEL_LIVE","cancellation interrupts and releases the thread
     let next=await tool("codex_review",{repo,thread_id:job.thread_id,profile:"probe",prompt:"仅回复 resumed，不使用工具。",wait_seconds:10});
     while(next.status==="running")next=await tool("codex_get_result",{job_id:next.job_id,wait_seconds:10});
     assert.equal(next.status,"completed",JSON.stringify(next));
-    const tail=await tool("codex_get_project",{repo,thread_id:job.thread_id,last_turns:1});
+    const tail=await tool("codex_start",{repo,thread_id:job.thread_id,last_turns:1});
     assert.equal(tail.anchor_turn_id,next.turn_id);
     assert.ok(tail.messages.some(m=>m.role==="assistant" && m.text.includes("resumed")));
     assert.ok(tail.messages.every(m=>m.turn_id===next.turn_id));
@@ -384,12 +390,12 @@ acceptance("BRIDGE_EPHEMERAL_LIVE","ephemeral probe without a persistent thread"
     assert.equal(job.status,"completed",JSON.stringify(job));
     assert.equal(job.thread_id,null);
     assert.ok(job.final_response.includes("ephemeral-ok"));
-    const row=(await call("codex_list_jobs",{repo})).find(j=>j.job_id===job.job_id);
+    const row=(await call("codex_get_result",{repo})).find(j=>j.job_id===job.job_id);
     assert.equal(row.thread_action,"new_ephemeral");assert.equal(row.repo,repo);assert.equal(row.profile,"probe");assert.ok(row.model_used);
     const db=new DatabaseSync(path.join(directory,"oauth.sqlite"),{readOnly:true});
     let id;try{id=db.prepare("SELECT thread FROM jobs WHERE id=?").get(job.job_id).thread;}finally{db.close();}
     assert.ok(id);
-    const listed=await call("codex_get_project",{repo,limit:50});
+    const listed=await call("codex_start",{repo,limit:50});
     assert.deepEqual(listed.warnings,[]);assert.ok(listed.recent_threads.every(t=>t.thread_id!==id));
     const state=new DatabaseSync(path.join(process.env.CODEX_HOME??path.join(process.env.USERPROFILE,".codex"),"state_5.sqlite"),{readOnly:true});
     try{assert.equal(state.prepare("SELECT id FROM threads WHERE id=?").get(id),undefined);}finally{state.close();}
@@ -417,14 +423,14 @@ acceptance("BRIDGE_FORK_LIVE","fork through a completed turn, rename and resume"
       // The selected parent is already owned by the desktop app.
       const busy=await call("codex_review",{repo,thread_id:parent,profile:"probe",prompt:"只回复 ok。"});
       assert.equal(busy.error_code,"THREAD_BUSY");
-      const branch=await call("codex_fork",{repo,thread_id:parent,last_turn_id:pivot.id,title:"指定轮次分叉验收"});
+      const branch=await call("codex_thread",{action:"fork",repo,thread_id:parent,last_turn_id:pivot.id,title:"指定轮次分叉验收"});
       assert.notEqual(branch.thread_id,parent);assert.equal(branch.title,"[Gem][Fork] 指定轮次分叉验收");
       const read=async()=> (await owner.request("thread/read",{threadId:branch.thread_id,includeTurns:true})).thread;
       const initial=await read();
       assert.equal(initial.turns.length,1);
       const texts=t=>t.items.filter(i=>i.type==="userMessage").map(i=>i.content);
       assert.deepEqual(texts(initial.turns[0]),texts(pivot));
-      await call("codex_rename_thread",{repo,thread_id:branch.thread_id,title:"分叉续接验收"});
+      await call("codex_thread",{action:"rename",repo,thread_id:branch.thread_id,title:"分叉续接验收"});
       assert.equal((await read()).name,"[Gem][Fork] 分叉续接验收");
       let job=await call("codex_review",{repo,thread_id:branch.thread_id,profile:"probe",prompt:"仅回复 fork-ok。",wait_seconds:10});
       while(job.status==="running")job=await call("codex_get_result",{job_id:job.job_id,wait_seconds:10});

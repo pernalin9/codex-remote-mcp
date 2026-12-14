@@ -13,6 +13,7 @@
 
 ### v0.7.0
 - **升级动作**：`git pull` → `npm run build` → `npm run ctl -- restart` → 在 Gemini 页面打开左下角 **[设置] - [Developer Mode] - [Sync schema]**，再调用 `codex_start(include_rules=true, mode=...)`。
+- **同步后核对**：远程 12 个工具、本地直连 7 个。私有规则如引用旧入口，将任务列表改为 `codex_get_result`（省略 `job_id`），分叉和改名改用 `codex_thread`，项目与历史查询改用 `codex_start`。
 - **老用户默认配置**：升级重启后若本地旧 `config/profiles.json` 覆盖了全部默认档位，桥接会自动将其备份为 `config/profiles.json.bak` 并回归自动演进的默认模型策略；同时默认自动开启 `UPDATE_NOTIFY_ENABLED=true` 与 `AUTO_UPDATE_ENABLED=true`（可在 `.env` 中分别禁用）。
 
 ### v0.6.2
@@ -23,7 +24,7 @@
 
 ### v0.6.0
 - **升级动作**：`git pull` → `npm install` → `npm run build` → `npm run ctl -- restart` → 在 Gemini Developer Mode 的 **Tool Schemas** 点击 **Sync schema**，再调用 `codex_start(include_rules=true, mode=...)` 加载三态协作规则。
-- **可选配置**：本机 Antigravity 等本地编程 Agent 可直接挂 `node dist/cli-mcp-local.js` 走私有管道免 OAuth 直连（仅暴露 10 个核心 Codex 工具）；需要清理历史预览短链清单时运行 `npm run ctl -- clear-views`。
+- **可选配置**：本机 Antigravity 等本地编程 Agent 可直接挂 `node dist/cli-mcp-local.js` 走私有管道免 OAuth 直连（仅暴露核心 Codex 工具）；需要清理历史预览短链清单时运行 `npm run ctl -- clear-views`。
 
 ### v0.5.0
 - **升级动作**：`git pull` → `npm run build` → 先执行 `npm run ctl -- restart` 重启桥接 → 再按需执行 `npm run repo -- mode all`。旧版桥接在线时切勿先写入新格式 `repos.json`。无需 Sync schema。

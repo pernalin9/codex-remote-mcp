@@ -206,7 +206,7 @@ export function createStart(executable:string,readNotices:()=>{code:string;messa
     const result = {
       ...(pending.length ? {notices:pending} : {}),
       ...(input.include_rules === false ? {} : {mode,workflow_rules:rules(mode)}),
-      repos:projects.map(({name,aliases,note})=>({name,aliases,note})),
+      repos:projects.map(({name,aliases,note})=>({name,...(aliases.length?{aliases}:{}),...(note?{note}:{})})),
       profiles:{} as Record<string,Selection>,
       recent_threads:[] as Summary[],
       runtime:{

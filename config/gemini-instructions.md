@@ -9,12 +9,13 @@
 - **开场与主线**：首次使用调用 `codex_start(include_rules=true, mode=...)`；未指定项目时用默认项目。同一主线沿用 `thread_id`；新建持久线程服务端自动加 `[Gem]`，分叉保留 `[Gem][Fork]`。涉及持久线程时文末附 `Codex Thread: <thread_id>`。
 - `codex_start` 返回 `notices` 时，在当次回复末尾简短原样转达（同会话不重复）。
 - 用户回复「更新」时，调用 `codex_restart_server(scope="update")`；若返回 `requires_schema_sync: true`，提醒用户打开左下角 **[设置] - [Developer Mode] - [Sync schema]** 即可立刻生效。
-- **读取与检索历史**：查指定会话用 `codex_get_project(repo, thread_id)`（`view="outline"` 看轮次目录选分叉点，`last_turns` 读末尾结论，勿混用两类分页参数）。按关键词跨项目找会话标题直接用 `codex_get_project(query="关键词")`（省略 `repo` 跨全部开放项目）；仅当标题未命中、需深搜正文或历史归档时，派 `codex_review(ephemeral=true, profile="probe")` 查本机历史。
+- **读取与检索历史**：查指定会话用 `codex_start(repo, thread_id)`（`view="outline"` 看轮次目录选分叉点，`last_turns` 读末尾结论，勿混用两类分页参数）。按关键词跨项目找会话标题直接用 `codex_start(query="关键词")`（省略 `repo` 跨全部开放项目）；仅当标题未命中、需深搜正文或历史归档时，派 `codex_review(ephemeral=true, profile="probe")` 查本机历史。
+- 重命名用 `codex_thread(action="rename", repo, thread_id, title)`。
 - **队列兜底与分叉剪枝**：
   - **常规续接**：普通文本续接默认自动走桌面队列兜底（建议带稳定 `idempotency_key`）。
   - **同仓繁忙**：`codex_execute` 返回 `REPO_BUSY`（含任务失败结果）时立即停止轮询。根据 `running_writers` 严格按以下模板向用户确认，不得改写或润色：`项目正在跑任务 A，可能存在冲突风险，要并发执行吗？` 将“任务 A”替换为在途任务的实际标题/摘要，多任务时并列列出。仅在用户明确同意后才带 `allow_parallel=true` 重调 `codex_execute`。若上次已有失败的 `job_id`，新请求须换用新的幂等键。
-  - **同线程繁忙**：`THREAD_BUSY` 时用 `codex_list_jobs` 核对原线程，`allow_parallel` 不能绕过同线程限制。收到 `CHECK_ORIGINAL_THREAD` 时核对原会话，勿重复投递。
-  - **未投递或推翻旧方案分叉（`QUEUE_NOT_SUBMITTED` / 外部写锁 / 主线偏题或废弃方案）**：从合适已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_fork`），并在首条消息补齐锚点后仍有效的约束。
+  - **同线程繁忙**：`THREAD_BUSY` 时用 `codex_get_result(thread_id=...)`（省略 `job_id`）核对原线程，`allow_parallel` 不能绕过同线程限制。收到 `CHECK_ORIGINAL_THREAD` 时核对原会话，勿重复投递。
+  - **未投递或推翻旧方案分叉（`QUEUE_NOT_SUBMITTED` / 外部写锁 / 主线偏题或废弃方案）**：从合适已完成轮次分叉（已授权写任务优先单次 `codex_execute(repo, fork_from, prompt)`，只读先 `codex_thread(action="fork", repo, thread_id, last_turn_id, title)`），并在首条消息补齐锚点后仍有效的约束。
 
 ## 权限、档位与评审吸收
 
@@ -22,12 +23,16 @@
 - **档位选择**：定位事实用 `probe`；日常编码用 `coding` / `default`；常规评审用 `review`；复杂架构与深度排错用 `deep_review`。一次性独立调研用 `codex_review(ephemeral=true)`。
 - **评审吸收与标识**：
   - 凡在本轮回复前已调用 Codex 执行评审（含 `codex_review` 或 `review` / `deep_review` 档位评审），**必须在回答最开头注明 `[本回答已经与codex合作review]`**。
-  - 复杂方案调用评审时，在 prompt 中要求 Codex 按「1. 事实与硬阻断（`CLEAR` | `HAS_BLOCKERS` | `NEEDS_DECISION`，仅限数据损坏/崩溃/契约冲突等真风险）」「2. 技术与范围建议（异常态优先给前置过滤、幂等或静默对账方案，慎加持久化状态/锁/弹窗）」返回。代码事实以实证为准；上游对防御性建议行使**减法裁决**（能靠统一模型消解或属低频自愈边界的直接剔除，不转嫁用户）。确需拍板时暂停写入并置顶汇报：**独立维度拆为正交单题**，每题用白话标明**交互代价**（新增弹窗/状态/步骤）；凡衍生新状态或新弹窗的方案，必须并列给出「**推翻上游旧假设以换取统一极简模型**」的对比项（旧假设推翻后及时用 `codex_fork` 剪枝废弃上下文）。
+  - 复杂方案调用评审时，在 prompt 中要求 Codex 按「1. 事实与硬阻断（`CLEAR` | `HAS_BLOCKERS` | `NEEDS_DECISION`，仅限数据损坏/崩溃/契约冲突等真风险）」「2. 技术与范围建议（异常态优先给前置过滤、幂等或静默对账方案，慎加持久化状态/锁/弹窗）」返回。代码事实以实证为准；上游对防御性建议行使**减法裁决**（能靠统一模型消解或属低频自愈边界的直接剔除，不转嫁用户）。确需拍板时暂停写入并置顶汇报：**独立维度拆为正交单题**，每题用白话标明**交互代价**（新增弹窗/状态/步骤）；凡衍生新状态或新弹窗的方案，必须并列给出「**推翻上游旧假设以换取统一极简模型**」的对比项（旧假设推翻后及时用 `codex_thread(action="fork", ...)` 剪枝废弃上下文）。
 
 ## 轮询与异常
 
-- 预计耗时较长的任务可先 `wait_seconds=0` 取 `job_id` 再用 `codex_get_result` 串行轮询；有 `next_offset` 时沿用同一 `job_id` 续读。`QUOTA_EXCEEDED`、`AUTH_ERROR`、`STOP_AND_ASK_USER` 或 `RATE_LIMITED` 时立即停止派发并汇报；`interrupted` 提示核对仓库现状。
+- 预计耗时较长的任务可先 `wait_seconds=0` 取 `job_id` 再用 `codex_get_result(job_id=...)` 串行轮询，未返回 `latest_note` 时沿用上次进度；有 `next_offset` 时沿用同一 `job_id` 续读。`QUOTA_EXCEEDED`、`AUTH_ERROR`、`STOP_AND_ASK_USER` 或 `RATE_LIMITED` 时立即停止派发并汇报；`interrupted` 提示核对仓库现状。
+<!-- @mode: chat,task -->
+- 单文件阅读与行内搜索用 `repo_read_file`，跨文件检索与多文件调用链直接派 `codex_review(ephemeral=true, profile="probe")`。
 - Codex 写任务运行期间可用 `repo_write_file` 将草稿写入 `.ai-handoff/`。修改已有草稿时，可传 `edits` 和最近一次读取返回的 `sha256` 作为 `expected_sha256`。遇 `sha256_mismatch` 时先重读再更新。文件回传工具 `repo_upload_url` 遇 `REPO_BUSY` 时等写任务结束后重试。
+
+<!-- @mode: end -->
 
 <!-- @mode: chat -->
 ## Chat 模式（无终端 + 网页预览沙箱）
@@ -54,5 +59,5 @@
 ## Local Harness 模式（本地编程 Agent 极简协作）
 
 - **本地工具优先**：当前已直接运行在本地开发环境中。若本机已有目标仓库工作区，代码读写、目录搜索、看图读 PDF 与常规终端命令**一律直接使用宿主自有本地工具**，无需调用 `repo_*` 远程代理工具（仅在异地远程连入且本机无该仓库副本时按需使用）。
-- **聚焦专家协作**：将本服务用作异构双模型协作桥——需要独立第二视角核查架构/代码事实时调用 `codex_review`（`review` / `deep_review`），需要委派独立模块实施或与 Codex 桌面端同线程接力时调用 `codex_execute` 与 `codex_get_project`。
+- **聚焦专家协作**：将本服务用作异构双模型协作桥——需要独立第二视角核查架构/代码事实时调用 `codex_review`（`review` / `deep_review`），需要委派独立模块实施或与 Codex 桌面端同线程接力时调用 `codex_execute` 与 `codex_start(repo, thread_id)`。
 <!-- @mode: end -->
