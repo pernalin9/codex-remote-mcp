@@ -57,3 +57,4 @@
 - **隧道断连 / 502 / 长轮询中断**：查本机 Clash/Mihomo TUN 干扰；查 Cloudflare Security Events 是否被免费版 Bot Fight Mode 拦截。
 - **Windows 写文件报 `app runtime provisioning service is unavailable`**：查 `.env` 是否误指桌面端内置 `codex.exe`，或计划任务是否跑在 `SYSTEM` 账户下。
 - **找不到 Gemini Custom Apps 入口**：直接给链接 `https://gemini.google.com/usage?hl=en`。
+- **调用 Codex 桌面端专属能力失败（如内置浏览器 `@Browser` 报 `The browser access host is unavailable` 等依赖桌面宿主进程的功能）**：属于架构边界。桥接默认通过独立 Codex CLI（`app-server`）执行，不运行在 Codex 桌面端宿主进程内，因此不原生支持仅挂载在桌面端的专属能力（也不提供绕过写锁强制直投队列的参数）。**通用兜底用法**：先在 Codex 桌面端打开并聚焦目标会话（在桌面端选好模型与权限），再在 Gemini 里指定该会话发起普通文本续接，且不传模型/推理强度覆盖、本地图片或 `full_access`，即可借桌面写锁自动转入桌面队列，由桌面端宿主执行（如需统一默认模型，直接修改本机 `config/profiles.json` 热加载即可）。
