@@ -1,7 +1,7 @@
 {
-  "version": "0.7.0",
-  "tag": "v0.7.0",
-  "schemaVersion": 2,
+  "version": "0.7.1",
+  "tag": "v0.7.1",
+  "schemaVersion": 3,
   "requiresMigration": false,
-  "summary": "默认模型策略自动演进、精简部署引导，并新增基于 GitHub Release 的自动更新与更新提醒。"
+  "summary": "收拢任务与线程工具、放宽等待上限并精简运行态轮询，放行模板读取与子目录附件兜底。"
 }
