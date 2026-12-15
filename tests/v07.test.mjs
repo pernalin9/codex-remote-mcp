@@ -174,9 +174,11 @@ test("release metadata, semver ordering, schema gates and locked deployment copy
   const prompt=read("DEPLOY_PROMPT.md");
   const lines=prompt.split(/\r?\n/);
   for(const line of [
-    "### 阶段二：确认公网入口与核对默认配置",
+    "### 阶段二：确认接入方式与核对默认配置",
     "**第一块：需要你确认（1 项）**",
-    "**公网 HTTPS 暴露方案**（请我选择并确认域名）：",
+    "**接入方式**（请二选一）：",
+    "1. **仅本地编程 Agent 直连（最简，免域名与公网隧道）**：只用于本机 Antigravity、Claude Code、Cursor、DeepSeek Harness 等本地 Agent 接入 Codex 协同，无需公网入口与 Gemini 账号。",
+    "2. **远程接入 Gemini 网页端**（请先打开 `https://gemini.google.com/usage?hl=en` 确认页面右上角能看到 **`+ Custom`** 按钮，再选一种公网 HTTPS 入口并确认域名）：",
     "**第二块：以下将按默认配置自动完成**",
     "- **本地端口与登录自启**：使用探测到的首个空闲端口（默认从 `9088` 起），并开启登录自启。",
     "- **模型档位**：默认自动同步最新推荐模型策略，持续兼容最新模型，无需手动维护。",

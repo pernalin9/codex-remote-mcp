@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import nativeFs, * as fs from "node:fs";
@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { attachments, listFiles, readFile, resolveLocalImages, writeFile } from "../dist/file-ops.js";
 import { reply } from "../dist/tool-response.js";
+import { createLogPrefixer } from "../dist/log-lines.js";
 
 const png = Buffer.from("89504e470d0a1a0a","hex");
 const threadId = randomUUID();
@@ -1101,6 +1102,50 @@ test("restart scheduling waits for HTTP finish and only runs once",async t=>{
   assert.equal(calls,1);
 });
 
+test("log prefixes follow local line starts across writes, CRLF and split UTF-8",()=>{
+  let time=new Date(2026,0,2,3,4,5);
+  const prefix=createLogPrefixer(()=>time);
+  const write=text=>prefix(Buffer.from(text)).toString();
+  const stamp="[2026-01-02 03:04:05] ";
+  assert.equal(write(""),"");
+  assert.equal(write("single\n"),stamp+"single\n");
+  assert.equal(write("one\r\ntwo\n\nthree"),stamp+"one\r\n"+stamp+"two\n"+stamp+"\n"+stamp+"three");
+  assert.equal(write(""),"");
+  assert.equal(write(" more\r")," more\r");
+  time=new Date(2026,10,12,13,14,15);
+  assert.equal(write("\nnext\n"),"\n[2026-11-12 13:14:15] next\n");
+  const bytes=Buffer.from("日志\n");
+  assert.equal(Buffer.concat([prefix(bytes.subarray(0,1)),prefix(bytes.subarray(1))]).toString(),
+    "[2026-11-12 13:14:15] 日志\n");
+  assert.equal(write(""),"");
+});
+
+const logStamp=/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /;
+test("bridge fatal errors timestamp every stack line once on stderr and in daemon logs",t=>{
+  const f=runtimeFixture(t);
+  // Fail the preflight guard before any data directory or listener is opened.
+  for(const daemon of [false,true]){
+    const env={...process.env,PORT:"1"};
+    const logs=path.join(f.home,"logs");
+    if(daemon)env.CODEX_BRIDGE_DAEMON_LOG_DIR=logs;
+    else delete env.CODEX_BRIDGE_DAEMON_LOG_DIR;
+    const args=daemon?["--input-type=module","-e",'process.argv[2]="--preflight";void import("./dist/index.js");']:
+      [path.join(f.dist,"index.js"),"--preflight"];
+    const child=spawnSync(process.execPath,["--no-warnings",...args],{cwd:f.home,env,encoding:"utf8",windowsHide:true,timeout:10000});
+    assert.equal(child.status,1,child.stderr);
+    const output=daemon?fs.readFileSync(path.join(logs,"service-error.log"),"utf8"):child.stderr;
+    if(daemon)assert.equal(child.stderr,"");
+    assert.match(output,/Preflight requires a private temporary instance/);
+    assert.ok(output.endsWith("\n"));
+    const lines=output.trimEnd().split(/\r?\n/);
+    assert.ok(lines.length>1);
+    for(const line of lines){
+      assert.match(line,logStamp);
+      assert.doesNotMatch(line.replace(logStamp,""),logStamp);
+    }
+  }
+});
+
 test("compiled preflight reloads .env and keeps the configured data directory isolated",async t=>{
   const f=runtimeFixture(t);
   const envKeys=["PUBLIC_BASE_URL","PORT","CODEX_EXE","DEFAULT_REPO"];
@@ -1180,6 +1225,7 @@ test("ctl manages its verified fixture and issues codes only through the private
   assert.equal(fs.existsSync(path.join(data,"owner-password.txt")),false);
   const logs=await run("logs","-n","50");
   assert.match(logs,/service\.log/);
+  assert.match(logs,/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] Listening at /m);
   assert.equal(logs.includes(code),false);
   assert.match(await run("restart"),/Bridge running \(PID \d+\)/);
   const second=readInstance(data);
@@ -1341,6 +1387,9 @@ test("startup uses project .env and a data directory lock prevents a second reco
   fs.writeFileSync(profileFile,full);
   const first=launch();
   await eventually(()=>first.stdout().includes("Listening at"));
+  const lines=first.stdout().trimEnd().split(/\r?\n/);
+  for(const line of lines)assert.match(line,logStamp);
+  assert.ok(lines.some(line=>line.replace(logStamp,"").startsWith("Listening at ")));
   assert.equal(fs.existsSync(profileFile),false);
   assert.equal(fs.readFileSync(profileFile+".bak","utf8"),full);
   assert.equal(fs.existsSync(conflicting),false);

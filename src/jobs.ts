@@ -20,6 +20,16 @@ function repoForRoot(root:string) {
 }
 const partial="任务已中断，可能存在部分未完成修改。请先核对仓库现状。";
 const signature=(fields:unknown[])=>createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+function queuePolicy(input:Input){
+  const skipped:string[]=[];
+  if(input.model_override)skipped.push("model_override");
+  if(input.reasoning_effort)skipped.push("reasoning_effort");
+  if(input.full_access)skipped.push("full_access");
+  if(input.local_images?.length)skipped.push("local_images");
+  const queueAllowed=input.allow_queue!==false;
+  const queueCompatible=Boolean(input.thread_id) && skipped.length===0;
+  return {queueAllowed,queueCompatible,queueEligible:queueAllowed && queueCompatible,skipped};
+}
 type Writer={job_id:string;thread_id:string|null;title:string;phase:string;elapsed_ms:number};
 export class RepoBusyError extends ReviewError {
   constructor(readonly running_writers:Writer[]){super("REPO_BUSY");}
@@ -188,10 +198,8 @@ export class Jobs {
     }
     const id=randomUUID(),start=Date.now(),rootKey=diskPathKey(root);
     const networkAccess=Boolean(input.network_access);
-    const queueAllowed = input.allow_queue !== false;
-    const queueCompatible = Boolean(input.thread_id) && !input.full_access && !input.local_images?.length &&
-      !input.model_override && !input.reasoning_effort;
-    const queueEligible = queueAllowed && queueCompatible;
+    const queue=queuePolicy(input);
+    const {queueCompatible,queueEligible}=queue;
     const fingerprintFields:unknown[]=[rootKey,thread,input.prompt,...(imageIdentity?[imageIdentity]:[])];
     if(branch)fingerprintFields.push({fork:[branch.thread_id,branch.last_turn_id,branch.title]});
     const signatureFields=[input.model_override,input.reasoning_effort,input.profile,input.title];
@@ -234,7 +242,7 @@ export class Jobs {
       this.db.exec("COMMIT");
     } catch (err) {this.db.exec("ROLLBACK");throw err;}
     const controller=new AbortController();
-    const done=this.perform(id,mode,{...input,imageIdentity,boundThreadRoot,projectless},root,controller.signal,queueEligible).finally(()=>this.finish(id));
+    const done=this.perform(id,mode,{...input,imageIdentity,boundThreadRoot,projectless},root,controller.signal,queue).finally(()=>this.finish(id));
     this.live.set(id,{controller,done});
     return this.readResult(id,input.wait_seconds??defaultWaitSeconds);
   }
@@ -242,7 +250,8 @@ export class Jobs {
     if(projectless || isProjectlessDirectory(root) || !this.preview)return undefined;
     try{return this.preview(root,text,title);}catch{return undefined;}
   }
-  private async perform(id:string,mode:"review"|"execute",input:Input,root:string,signal:AbortSignal,queueEligible:boolean){
+  private async perform(id:string,mode:"review"|"execute",input:Input,root:string,signal:AbortSignal,queue:ReturnType<typeof queuePolicy>){
+    const {queueAllowed,queueEligible,skipped}=queue;
     let thread=input.thread_id,mutated=false;
     const recordTitle=(name?:string|null)=>{
       if(mode==="execute" && !input.title && !input.fork_from && name?.trim()){
@@ -327,6 +336,10 @@ export class Jobs {
       const stop=["AUTH_ERROR","QUOTA_EXCEEDED"].includes(code);
       if(signal.aborted || reason==="CODEX_interrupted" || (mode==="execute" && ["APP_SERVER_EXITED","APP_SERVER_TIMEOUT"].includes(reason)))status="interrupted";
       out={running_writers:e instanceof RepoBusyError?e.running_writers:undefined,turn_id:turnId,error_code:code,error:status==="interrupted"?partial:stop?"请检查账号或额度，再按需重启并续接原线程。":reason,action_required:stop?"STOP_AND_ASK_USER":undefined,resume_command:stop&&thread&&!input.ephemeral?"codex_restart_server":undefined};
+      if(code==="THREAD_BUSY" && input.thread_id && queueAllowed && !queueEligible && this.run.queue){
+        out.queue_skipped_by=skipped;
+        out.hint=`线程正被外部会话占用，因本次传入了 ${skipped.join(" / ")} 未走桌面队列兜底；如需自动排队请去掉这些参数后用普通文本续接，或从已完成轮次分叉。`;
+      }
     }
     if(forkWarning)out.warning=forkWarning;
     if(autoReviewStatus)out.auto_review_status=autoReviewStatus;

@@ -11,29 +11,36 @@ import { threadManagement } from "./thread-management.js";
 import { bridgePort, codexExecutable, dataDirectory, loadBridgeEnv, lockDataDirectory, publicOrigin } from "./runtime.js";
 import { publishInstance } from "./instance.js";
 import { bridgeRestartOperations, checkPreflight } from "./bridge-restart.js";
+import { createLogPrefixer } from "./log-lines.js";
 
 const daemonLogDir = process.env.CODEX_BRIDGE_DAEMON_LOG_DIR;
 if (daemonLogDir) {
   delete process.env.CODEX_BRIDGE_DAEMON_LOG_DIR;
   mkdirSync(daemonLogDir, { mode: 0o700, recursive: true });
-  const outFd = openSync(path.join(daemonLogDir, "service.log"), "a", 0o600);
-  const errFd = openSync(path.join(daemonLogDir, "service-error.log"), "a", 0o600);
-  const redirect = (fd: number) => ((chunk: string | Uint8Array, encoding?: BufferEncoding | ((err?: Error | null) => void), cb?: (err?: Error | null) => void) => {
+}
+function installLog(stream:NodeJS.WriteStream,name:string){
+  const fd=daemonLogDir ? openSync(path.join(daemonLogDir,name),"a",0o600) : undefined;
+  const original=stream.write.bind(stream);
+  const prefix=createLogPrefixer();
+  stream.write = (chunk: string | Uint8Array, encoding?: BufferEncoding | ((err?: Error | null) => void), cb?: (err?: Error | null) => void) => {
     const callback = typeof encoding === "function" ? encoding : cb;
     const buf = typeof chunk === "string" ? Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8") : chunk;
-    try { writeSync(fd, buf); callback?.(null); return true; } catch (e) { callback?.(e as Error); return false; }
-  }) as typeof process.stdout.write;
-  process.stdout.write = redirect(outFd);
-  process.stderr.write = redirect(errFd);
-  process.on("uncaughtException", err => {
-    try { writeSync(errFd, (err?.stack ?? String(err)) + "\n"); } catch { /* ignore */ }
-    process.exit(1);
-  });
-  process.on("unhandledRejection", reason => {
-    try { writeSync(errFd, (reason instanceof Error ? reason.stack ?? reason.message : String(reason)) + "\n"); } catch { /* ignore */ }
-    process.exit(1);
-  });
+    const line=prefix(buf);
+    if(fd===undefined)return original(line,callback);
+    try { writeSync(fd,line); } catch (e) { callback?.(e as Error); return false; }
+    callback?.(null);
+    return true;
+  };
 }
+installLog(process.stdout,"service.log");
+installLog(process.stderr,"service-error.log");
+
+function fatal(reason:unknown){
+  const message=reason instanceof Error ? reason.stack??reason.message : String(reason);
+  process.stderr.write(message+"\n",()=>process.exit(1));
+}
+process.on("uncaughtException",fatal);
+process.on("unhandledRejection",fatal);
 
 const preflight=process.argv[2]==="--preflight";
 if(preflight && (process.env.PORT!=="0" || !process.env.CODEX_BRIDGE_DATA_DIR ||

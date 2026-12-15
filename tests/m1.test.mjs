@@ -92,6 +92,7 @@ test("ambiguous queue acknowledgement, service restart and duplicate submit only
     const recovered=new Jobs(db,reviewer);recovered.recover();
     const result=await recovered.get(first.job_id,2);
     assert.equal(result.final_response,"ok");assert.equal(result.delivery,"desktop_queue");
+    assert.ok(!("queue_skipped_by" in result || "hint" in result));
     assert.equal(reads,2);assert.equal(sends,1);
     assert.equal((await recovered.submit("review",input)).job_id,first.job_id);
     for(const overrides of [{model_override:"different"},{reasoning_effort:"high"},{allow_queue:false}]){
@@ -100,6 +101,47 @@ test("ambiguous queue acknowledgement, service restart and duplicate submit only
     }
     assert.equal(sends,1);
   }finally{db.close();}
+});
+
+test("THREAD_BUSY reports only the request parameters that skipped an available desktop queue",async t=>{
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const {resolveProjectPath}=await fixture("projects");
+  const root=await resolveProjectPath("pic");
+  fs.writeFileSync(path.join(root,"input.png"),Buffer.from("89504e470d0a1a0a","hex"));
+  const run=async()=>{throw new ReviewError("external writer","thread","THREAD_BUSY");};
+  run.authorizeFullAccess=run.resolveThreadRoot=async()=>root;
+  run.queue={submit:async()=>{throw Error("unexpected queue submission");}};
+  const jobs=new Jobs(db,run);
+  const submit=(overrides)=>jobs.submit("execute",{
+    repo:"pic",thread_id:"thread",prompt:JSON.stringify(overrides),...overrides
+  });
+  const all={local_images:["input.png"],full_access:true,reasoning_effort:"high",model_override:"custom"};
+  for(const [params,expected] of [
+    [{model_override:"custom"},["model_override"]],
+    [{reasoning_effort:"high"},["reasoning_effort"]],
+    [{full_access:true},["full_access"]],
+    [{local_images:["input.png"]},["local_images"]],
+    [{...all,allow_queue:true},["model_override","reasoning_effort","full_access","local_images"]]
+  ]){
+    const result=await submit(params);
+    assert.equal(result.error_code,"THREAD_BUSY");
+    assert.equal(result.error,"external writer");
+    assert.deepEqual(result.queue_skipped_by,expected);
+    assert.equal(result.hint,`线程正被外部会话占用，因本次传入了 ${expected.join(" / ")} 未走桌面队列兜底；如需自动排队请去掉这些参数后用普通文本续接，或从已完成轮次分叉。`);
+    assert.equal((await jobs.get(result.job_id)).hint,result.hint);
+  }
+  const noHint=async params=>{
+    const result=await submit(params);
+    assert.equal(result.error_code,"THREAD_BUSY");
+    assert.equal(result.error,"external writer");
+    assert.ok(!("queue_skipped_by" in result || "hint" in result));
+  };
+  await noHint({allow_queue:false});
+  await noHint({...all,allow_queue:false});
+  await noHint({thread_id:undefined,model_override:"custom"});
+  delete run.queue;
+  await noHint({reasoning_effort:"low"});
 });
 
 test("managed queue permissions recognize project ancestors and Windows namespaces",()=>{

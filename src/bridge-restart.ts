@@ -43,7 +43,8 @@ async function preflight() {
   child.stdin.on("error",()=>{});
   const lines=createInterface({input:child.stdout});
   lines.on("line",message=>{
-    if(Object.hasOwn(stageNames,message))stage=message as Stage;
+    const name=message.replace(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /,"");
+    if(Object.hasOwn(stageNames,name))stage=name as Stage;
   });
   const closed=new Promise<void>(resolve=>{
     const done=()=>{exited=true;resolve();};
