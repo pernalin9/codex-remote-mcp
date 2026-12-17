@@ -1,7 +1,7 @@
 {
-  "version": "0.7.2",
-  "tag": "v0.7.2",
+  "version": "0.7.3",
+  "tag": "v0.7.3",
   "schemaVersion": 3,
   "requiresMigration": false,
-  "summary": "适配历史分页与多段回答合并，并精简协作规则（无需 Sync schema，支持自动更新）。"
+  "summary": "精简协作规则，改进文件预览、任务结果分页和自动更新保护，新增脱敏错误日志。"
 }

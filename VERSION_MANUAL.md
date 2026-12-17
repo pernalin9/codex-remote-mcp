@@ -11,6 +11,9 @@
 
 ## 增量版本记录
 
+### v0.7.3
+- **升级动作**：从 v0.7.2 升级无需 Sync schema，支持空闲自动更新。手动升级执行 `git pull` → `npm run build` → `npm run ctl -- restart`。
+
 ### v0.7.2
 - **升级动作**：从 v0.7.1 升级无需 Sync schema。开启自动更新后，桥接检测到新版本并处于空闲时将自动升级生效，无需确认。手动升级执行 `git pull` → `npm run build` → `npm run ctl -- restart`。
 
