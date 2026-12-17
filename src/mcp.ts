@@ -13,6 +13,7 @@ import { installMedia } from "./media.js";
 import type { StartTool, ProjectTool } from "./start.js";
 import {Jobs,type BridgeRestartOps} from "./jobs.js";
 import {registerTools} from "./tools.js";
+import {observeToolCall} from "./mcp-error-log.js";
 import { type Reviewer } from "./app-server-client.js";
 
 export function redactLogPath(p: string): string {
@@ -85,7 +86,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
   function buildMcpServer(full: boolean, localOnly: boolean, res: ServerResponse) {
     const defaultMode = localOnly ? "local" : "chat";
     const instructions = localOnly
-      ? "本地直连模式：首次调用可执行 codex_start(mode=\"local\") 查看项目、档位、最近会话与精简协作规则。"
+      ? "本地直连模式：首次使用请先调用 codex_start(include_rules=true, mode=\"local\") 加载项目、档位、最近会话与精简协作规则。"
       : "首次使用请先调用 codex_start(include_rules=true, mode=...)。模式自检：检查你当前可用工具——不能直接执行 Shell/终端命令传 mode=\"chat\"；能执行 Shell/终端命令但处于云端隔离容器（不可直读宿主机路径）传 mode=\"task\"；直接运行在宿主机本地工作区传 mode=\"local\"。后续严格遵循返回的 workflow_rules。";
     const server = new McpServer({name:"codex-remote-mcp",version:LOCAL_VERSION,icons:[{src:base+"/codex-remote.png",mimeType:"image/png",sizes:["512x512"]}]},{instructions});
     server.registerTool("codex_start",{
@@ -118,6 +119,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
   app.locals.handleLocalMcp = async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const body = await readJsonBody(req);
+      observeToolCall("local", body, res);
       const server = buildMcpServer(true, true, res);
       const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
       res.on("close",()=>{void server.close().catch(()=>{});});
@@ -134,6 +136,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
   app.get("/mcp/v1",(_req,res)=>{res.set("Allow","POST").sendStatus(405);});
   app.post("/mcp/v1",authorize,async(req,res)=>{
     if (req.headers.origin && req.headers.origin !== base) {res.sendStatus(403);return;}
+    observeToolCall("remote", req.body, res);
     const server = buildMcpServer(Boolean(res.locals.fullGrant), false, res);
     const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
     res.on("close",()=>{void server.close().catch(()=>{});});
@@ -143,7 +146,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
   app.use((err: {status?:number},_req:express.Request,res:express.Response,next:express.NextFunction)=>{
     if (res.headersSent) return next(err);
     const status = err.status && err.status >= 400 && err.status <= 599 ? err.status : 500;
-    res.status(status).json({error:status === 500 ? "internal_error" : "invalid_request"});
+    res.set("Cache-Control", "private, no-store").status(status).json({error:status === 500 ? "internal_error" : "invalid_request"});
   });
   return app;
 }

@@ -56,9 +56,9 @@
 
 每轮失败后依次等待 30 秒、30 秒、5 分钟，第四轮仍失败则结束本次探测。没有缓存清单时，`codex_start` 可在后台补拉，已有探测或重试时不重复发起，补拉及整轮失败后冷却 5 分钟。日志仅记录通道、脱敏错误摘要、轮次和重试安排。
 
-当新版本的 `schemaVersion` 不高于本地且 `requiresMigration=false` 时，自动更新会等到任务和写操作结束。工具参数变化、迁移、关闭自动更新或本地条件阻止更新时，开启提醒的用户会在 `codex_start.notices` 收到消息。回复「更新」会调用 `codex_restart_server(scope="update")`。默认繁忙时返回 `busy`，`force=true` 会中止在途任务。结果含 `status`、`from_version`、`to_version`、`requires_schema_sync` 与 `message`。若需同步，在 Gemini 页面打开左下角 **[设置] - [Developer Mode] - [Sync schema]**。
+当新版本的 `schemaVersion` 不高于本地且 `requiresMigration=false` 时，自动更新会等到任务和写操作结束。若本地仓库存在未提交改动、自定义分支或无法快进合并的提交，自动更新会自动暂停并在 `codex_start.notices` 提示 `UPDATE_PAUSED_LOCAL_CHANGES`（受 `.gitignore` 忽略的 `.env`、`config/user-instructions.md`、`config/profiles.json`、`config/repos.json` 不影响自动更新）。工具参数变化、迁移、关闭自动更新或本地条件阻止更新时，开启提醒的用户会在 `codex_start.notices` 收到消息（本地直连模式提示刷新/重连 MCP 客户端，纯迁移版本不提示 Sync schema）。回复「更新」会调用 `codex_restart_server(scope="update")`。默认繁忙时返回 `busy`，`force=true` 会中止在途任务。结果含 `status`、`from_version`、`to_version`、`requires_schema_sync`（仅在 `status="restarting"` 且 Schema 升级时为 `true`）与 `message`。
 
-更新需要干净的 Git 工作区和可快进的本地分支。请确保 `origin` 指向可信仓库，更新会执行目标版本的项目构建脚本。锁文件哈希改变时才安装依赖。构建和隔离预检通过后桥接自动重启，失败时回滚并重新构建旧版本。发布时将与版本和标签一致的根目录 `release-manifest.json` 作为同名附件上传到 GitHub Release。
+更新需要干净的 Git 工作区和可快进的本地分支。请确保 `origin` 指向可信仓库，更新会执行目标版本的项目构建脚本。锁文件哈希改变时才安装依赖。构建和隔离预检通过后桥接自动重启，失败时先复核分支与工作区未被同期修改再回滚并重新构建旧版本（若检测到同期改动则返回 `ROLLBACK_SKIPPED` 交由人工处理）。发布时将与版本和标签一致的根目录 `release-manifest.json` 作为同名附件上传到 GitHub Release。
 
 ### 2. 热加载、重启、Sync Schema 与 OAuth 续期
 - **热加载**：修改 `config/gemini-instructions.md`、`config/user-instructions.md`、`config/repos.json`、`config/profiles.default.json`、`config/profiles.json` **无需重启、无需重连**，在 Gemini 聊天里重新触发一次 `codex_start` 即可生效。
@@ -78,12 +78,13 @@
 
 ## 四、文件与多模态边界
 
-- **多模态展示与双向流转（v0.6.0+）**：远程模式提供 `repo_preview`（生成 12 位短码持久动态预览页 `/v/:id` 与 Range 原始流 `/f/:id/:idx`，支持图片缩放/双图对比、内置 `pdfjs-dist` PDF 渲染、音视频播放、CSV/Markdown 预览、Office 下载卡与文件缺失占位降级）及 `repo_upload_url`（15 分钟一次性预授权 `PUT` / 单文件 `multipart` 回传通道，默认落 `.ai-handoff/uploads/`，显式路径默认 `overwrite=false` 并拦截可执行后缀）。Codex 回复中声明 `[[PREVIEW_FILE: relative/path | 说明]]` 会随任务结果自动生成预览。
-- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 8 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具。若仅本地使用而不配置公网域名，`.env` 中 `PUBLIC_BASE_URL` 可填占位值 `https://local.invalid` 以通过启动校验。
+- **多模态展示与双向流转（v0.6.0+）**：远程模式提供 `repo_preview`（生成 12 位短码持久动态预览页 `/v/:id` 与 Range 原始流 `/f/:id/:idx`，支持图片缩放/双图对比、内置 `pdfjs-dist` PDF 渲染、音视频播放、CSV/Markdown 预览、Office 下载卡与文件缺失占位降级）及 `repo_upload_url`（15 分钟一次性预授权 `PUT` / 单文件 `multipart` 回传通道，默认落 `.ai-handoff/uploads/`，显式路径默认 `overwrite=false` 并拦截可执行后缀）。Codex 回复中声明 `[[PREVIEW_FILE: relative/path | 说明]]` 会随任务结果自动生成预览（解析失败或超上限时在 `skipped_previews` 返回原因）。
+- **本地直连精简模式（Antigravity 等本地 Harness）**：通过 `node dist/cli-mcp-local.js` 经私有命名管道/Unix Socket 直连运行中的桥接进程（免 OAuth、免公网隧道），默认启用 `mode="local"` 且仅注册 8 个核心 Codex 协同工具，不暴露 5 个 `repo_*` 远程文件/媒体代理工具，同时关闭任务自动预览与远程标记后缀并恢复写工具真实的 `readOnlyHint: false`。若仅本地使用而不配置公网域名，`.env` 中 `PUBLIC_BASE_URL` 可填占位值 `https://local.invalid` 以通过启动校验。
 - **本地纯文本读取**：`repo_read_file` 仅读取纯文本（支持 UTF-8 与 UTF-16 BOM，自动拦截二进制/PDF 防止乱码灌上下文）；仓库内图片可通过 `local_images` 参数交由 Codex 本地识图。
 - **目录浏览与续读**：`repo_list_files` 按层返回目录项，支持普通文件硬链接及 `Samples~` 等名称。`repo_read_file` 的 `truncated` 表示达到字符、响应字节或搜索命中上限。`has_more=true` 时可将 `next_start_line` 作为下一次的 `start_line`。按行读取尽量返回完整行，单行超出一页容量时只返回该行开头，游标指向下一行。
 - **目录筛选**：默认跳过 `node_modules`、`dist`、`build`、`out`、`target`、`.next`、`coverage`、`__pycache__`、`generated`。用 `subdir="src/generated"` 可显式进入生成目录，`node_modules` 和敏感路径始终禁止列举。`exclude` 最多 20 项，按名称或仓库相对路径前缀排除，例如 `["vendor", "src/legacy/"]`。以上匹配均忽略大小写。
-- **检索与附件**：单文件用 `repo_read_file(search_query=...)`，不连续片段以独立的 `---` 行分隔。跨文件调用链用 `codex_review(ephemeral=true, profile="probe")`。`ATTACH_FILE` 与 `PREVIEW_FILE` 先按项目根目录解析。仅当路径不存在时尝试一层普通子目录，跳过敏感和默认排除目录。唯一命中时返回完整相对路径，重名时请显式指定子目录。
+- **检索与附件**：单文件用 `repo_read_file(search_query=...)`（指定 `end_line` 时限定在 `[start_line, end_line]` 范围内搜索），不连续片段以独立的 `---` 行分隔。跨文件调用链用 `codex_review(ephemeral=true, profile="probe")`。`ATTACH_FILE` 与 `PREVIEW_FILE` 先按项目根目录解析。仅当路径不存在时尝试一层普通子目录，跳过敏感和默认排除目录。唯一命中时返回完整相对路径，重名时请显式指定子目录。
+- **MCP 错误调用日志**：远程与本地通道的 `tools/call` 若发生参数校验失败、工具报错或同步任务失败，会在 `service-error.log` 记录脱敏单行 `MCP_TOOL_ERROR`（仅含通道、工具名、传入参数名列表与错误类型，不记录任何参数值或正文），可通过 `npm run ctl -- logs` 查看用于后续优化工具定义。
 - **交接文件更新**：`repo_write_file` 接受完整 `content` 或顺序执行的 `edits: [{old_text, new_text}]`，最终文件最多 1 MiB。局部更新要求已有 UTF-8 文件、`overwrite=true`，且每项原文恰好命中一次。可传最近读取的 `sha256` 作为 `expected_sha256`，摘要冲突返回 `sha256_mismatch`，目标缺失返回 `not_found`。Codex 写任务运行期间仍可保存交接草稿。
 
 ---

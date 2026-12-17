@@ -492,3 +492,59 @@ test("temporary reviews reject resume and retry as fresh ephemeral turns",async(
     assert.equal(job.model_used,"resolved-model");
   } finally {db.close();}
 });
+
+test("job pagination respects byte budget, downgrades oversized attachments and never splits surrogate pairs",async()=>{
+  const db=new DatabaseSync(":memory:");
+  const answer="a".repeat(11999)+"🌱"+"tail";
+  const jobs=new Jobs(db,async()=>({thread_id:"t-emoji",turn_id:"turn-e",final_response:answer,truncated:false}));
+  try {
+    const first=await jobs.submit("review",{repo:"pic",prompt:"emoji"});
+    assert.equal(first.final_response.isWellFormed(),true);
+    assert.equal(first.next_offset,11999);
+    const second=await jobs.get(first.job_id,0,first.next_offset);
+    assert.equal(first.final_response+second.final_response,answer);
+    assert.equal(second.next_offset,null);
+
+    const bigText="\u0001".repeat(25000);
+    db.prepare("INSERT INTO jobs(id,thread,root,mode,status,started,ended,result) VALUES('big','t','r','review','completed',1,2,?)").run(
+      JSON.stringify({final_response:bigText,truncated:false,attached_files:[{path:"a.txt",content:"x".repeat(115000)}]})
+    );
+    let assembled="", offset=0, pages=0;
+    while(offset!==null && pages++<10){
+      const page=await jobs.get("big",0,offset);
+      if(offset===0)assert.equal(page.attached_files[0].skipped_reason,"response_budget_exceeded");
+      assembled+=page.final_response;
+      offset=page.next_offset;
+    }
+    assert.equal(assembled,bigText);
+    assert.equal(offset,null);
+  } finally {db.close();}
+});
+
+test("observeToolCall logs sanitized MCP_TOOL_ERROR for validation, tool and job errors without leaking values",async()=>{
+  const {observeToolCall}=await import("../dist/mcp-error-log.js");
+  const {EventEmitter}=await import("node:events");
+  const logged=[];
+  const run=(body,responsePayload)=>{
+    const res=Object.assign(new EventEmitter(),{
+      write(){return true;},
+      end(){return this;}
+    });
+    observeToolCall("remote",body,res,line=>logged.push(line));
+    res.end(JSON.stringify(responsePayload));
+  };
+  run({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"codex_get_project",arguments:{query:"secret-val",thread_id:"t1",repo:"pic"}}},
+    {jsonrpc:"2.0",id:1,result:{isError:true,content:[{type:"text",text:JSON.stringify({error:"INVALID_PROJECT_VIEW"})}]}});
+  run({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"codex_execute",arguments:{prompt:"super-secret-prompt",repo:"pic"}}},
+    {jsonrpc:"2.0",id:2,result:{content:[{type:"text",text:JSON.stringify({status:"failed",error_code:"THREAD_BUSY"})}]}});
+  run({jsonrpc:"2.0",id:3,method:"tools/call",params:{name:"codex_start",arguments:{bad_param:"hidden"}}},
+    {jsonrpc:"2.0",id:3,error:{code:-32602,message:"Invalid arguments"}});
+  assert.equal(logged.length,3);
+  assert.doesNotMatch(logged.join("\n"),/secret-val|super-secret-prompt|hidden/);
+  const parsed=logged.map(l=>JSON.parse(l.replace(/^MCP_TOOL_ERROR /,"")));
+  assert.deepEqual(parsed.map(p=>[p.tool,p.kind,p.error??p.code,p.arg_keys]),[
+    ["codex_get_project","tool_error","INVALID_PROJECT_VIEW",["query","repo","thread_id"]],
+    ["codex_execute","job_error","THREAD_BUSY",["prompt","repo"]],
+    ["codex_start","rpc_error",-32602,["bad_param"]]
+  ]);
+});
