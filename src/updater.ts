@@ -5,6 +5,7 @@ import path from "node:path";
 import {promisify} from "node:util";
 import type {Jobs,BridgeRestartOps} from "./jobs.js";
 import {ReleaseFeed,needsConfirmation,needsSync,newer,releaseNotices,type Release} from "./release.js";
+import type {RuleMode} from "./config.js";
 import {projectRoot,updateSettings} from "./runtime.js";
 import {LOCAL_VERSION} from "./version.js";
 
@@ -16,7 +17,7 @@ const build=["run","build"];
 
 export function updateResult(status:string,message:string,release?:Release) {
   return {status,scope:"update" as const,from_version:LOCAL_VERSION,to_version:release?.version??LOCAL_VERSION,
-    requires_schema_sync:!!release && needsSync(release),message};
+    requires_schema_sync:status==="restarting" && !!release && needsSync(release),message};
 }
 export type UpdateResult=ReturnType<typeof updateResult>;
 
@@ -47,7 +48,7 @@ export async function installRelease(feed:ReleaseFeed,preflight:()=>Promise<void
   // Recheck eligibility against the fresh manifest, even if the scheduled check was compatible.
   if(automatic && needsConfirmation(release))return updateResult("confirmation_required","此版本需要确认。",release);
 
-  let changed=false,stage="FETCH_FAILED";
+  let changed=false,merged=false,target="",stage="FETCH_FAILED";
   const unchanged=async()=>await git("rev-parse","HEAD")===prevCommit &&
     await git("branch","--show-current")===branch && !await git("status","--porcelain");
   try {
@@ -57,12 +58,13 @@ export async function installRelease(feed:ReleaseFeed,preflight:()=>Promise<void
     const ref="refs/tags/"+release.tag;
     const tag=await git("rev-parse","--verify",ref);
     if(await git("ls-remote","--refs","origin",ref)!==tag+"\t"+ref)throw Error();
-    const target=await git("rev-parse","--verify",ref+"^{commit}");
+    target=await git("rev-parse","--verify",ref+"^{commit}");
     if(JSON.parse(await git("show",target+":package.json")).version!==release.version)throw Error();
     stage="NON_FAST_FORWARD";
     await git("merge-base","--is-ancestor",prevCommit,target);
     if(!await unchanged())return dirty();
     await git("merge","--ff-only","--no-overwrite-ignore",target);
+    merged=true;
     stage="INSTALL_FAILED";
     changed=await hash()!==before;
     if(changed)await npm(install);
@@ -72,9 +74,16 @@ export async function installRelease(feed:ReleaseFeed,preflight:()=>Promise<void
     await preflight();
     return updateResult("restarting","更新预检通过，正在重启桥接。",release);
   } catch {
-    // Never discard edits or branch switches made by another process during a fetch.
-    if(["FETCH_FAILED","INVALID_RELEASE_TAG","NON_FAST_FORWARD"].includes(stage) &&
-       !await unchanged().catch(()=>false))return dirty();
+    if(!merged){
+      if(!await unchanged().catch(()=>false))return dirty();
+      return updateResult(stage,"更新未开始或前置检查失败，当前版本未变更。",release);
+    }
+    const stillControlled=await git("branch","--show-current").catch(()=>"")===branch &&
+      await git("rev-parse","HEAD").catch(()=>"")===target &&
+      !(await git("status","--porcelain").catch(()=>"dirty"));
+    if(!stillControlled){
+      return updateResult("ROLLBACK_SKIPPED","更新失败，但检测到本地工作区或分支已被修改，为避免覆盖改动已停止自动回滚，请手动恢复仓库状态。",release);
+    }
     try{
       await git("reset","--hard",prevCommit);
       let restored=true;
@@ -95,7 +104,7 @@ export class Updater {
   private checking=false;
   private nextPull=0;
   private onRelease?:()=>void;
-  private failed?:{version:string;until:number};
+  private failed?:{version:string;until:number;reason?:string};
   private stopped=false;
   constructor(readonly feed=new ReleaseFeed(updateSettings()),private installUpdate=installRelease){}
 
@@ -103,13 +112,14 @@ export class Updater {
     return !this.stopped && (this.feed.settings.notify || this.feed.settings.auto);
   }
 
-  notices=()=>{
+  notices=(mode:RuleMode="chat")=>{
     const latest=this.feed.latest;
     if(this.enabled && !latest && !this.checking && Date.now()>=this.nextPull){
       this.nextPull=Date.now()+5*60_000;
       queueMicrotask(()=>this.check());
     }
-    return releaseNotices(this.feed.settings,latest,!!this.failed && this.failed.version===latest?.version);
+    const failedState=this.failed && this.failed.version===latest?.version ? (this.failed.reason ?? true) : false;
+    return releaseNotices(this.feed.settings,latest,failedState,mode);
   };
 
   start(jobs:Jobs,ops:BridgeRestartOps){
@@ -160,13 +170,13 @@ export class Updater {
       this.idleRetry.unref();
       return;
     }
-    const failed=()=>{
-      this.failed={version:m.version,until:Date.now()+UPDATE_INTERVAL_MS};
-      console.warn("Automatic update deferred for "+m.version);
+    const failed=(reason?:string)=>{
+      this.failed={version:m.version,until:Date.now()+UPDATE_INTERVAL_MS,reason};
+      console.warn("Automatic update deferred for "+m.version+(reason?" ("+reason+")":""));
     };
     void this.request(jobs,ops,false,undefined,queueMicrotask,true).then(result=>{
-      if(!["restarting","up_to_date","confirmation_required"].includes(result.status))failed();
-    },failed);
+      if(!["restarting","up_to_date","confirmation_required"].includes(result.status))failed(result.status);
+    },()=>failed());
   }
   request(jobs:Jobs,ops:BridgeRestartOps,force:boolean,key:string|undefined,
     afterResponse:(run:()=>void)=>void,automatic=false){

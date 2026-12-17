@@ -7,6 +7,7 @@ import {createProxyResolver} from "./release-proxy.js";
 import {z} from "zod";
 import {LOCAL_SCHEMA_VERSION,LOCAL_VERSION} from "./version.js";
 import type {updateSettings} from "./runtime.js";
+import type {RuleMode} from "./config.js";
 
 const semver=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 function parseVersion(value:string) {
@@ -40,11 +41,27 @@ export const newer=(m:Release)=>compareVersions(m.version,LOCAL_VERSION)>0;
 export const needsSync=(m:Release)=>m.schemaVersion>LOCAL_SCHEMA_VERSION;
 export const needsConfirmation=(m:Release)=>needsSync(m)||m.requiresMigration;
 
-export function releaseNotices(settings:Settings,m?:Release,failed=false) {
+const localChangePauseCodes=new Set(["DIRTY_WORKTREE","NON_FAST_FORWARD","DETACHED_HEAD"]);
+
+export function releaseNotices(settings:Settings,m?:Release,failed:boolean|string=false,mode:RuleMode="chat") {
   if(!settings.notify || !m || !newer(m))return [];
-  if(needsConfirmation(m))return [{code:"UPDATE_REQUIRES_CONFIRMATION",
-    message:"检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。完成后在gemini页面打开左下角[设置] - [Developer Mode] - [Sync schema] 即可立刻生效"}];
-  if(!settings.auto || failed)return [{code:"UPDATE_AVAILABLE",message:"检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。"}];
+  if(typeof failed==="string" && localChangePauseCodes.has(failed)){
+    return [{code:"UPDATE_PAUSED_LOCAL_CHANGES",
+      message:"检测到 Codex Remote MCP 有新版本，但本地代码存在未提交改动或自定义提交，已暂停自动更新（如需升级请手动合并）。"}];
+  }
+  if(needsSync(m)){
+    return [{code:"UPDATE_REQUIRES_CONFIRMATION",
+      message:mode==="local"
+        ? "检测到 Codex Remote MCP 有新版本（含工具参数变更），回复「更新」可自动升级。完成后请刷新或重连本地 MCP 客户端以同步最新工具定义。"
+        : "检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。完成后在gemini页面打开左下角[设置] - [Developer Mode] - [Sync schema] 即可立刻生效"}];
+  }
+  if(m.requiresMigration){
+    return [{code:"UPDATE_REQUIRES_CONFIRMATION",
+      message:mode==="local"
+        ? "检测到 Codex Remote MCP 有新版本（涉及配置迁移），回复「更新」可确认升级。"
+        : "检测到 Codex Remote MCP 有新版本（涉及配置迁移），回复「更新」可确认升级，升级后无需 Sync schema。"}];
+  }
+  if(!settings.auto || Boolean(failed))return [{code:"UPDATE_AVAILABLE",message:"检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。"}];
   return [];
 }
 
@@ -132,19 +149,26 @@ export class ReleaseFeed {
     }
     let proxy:URL|undefined;
     try{proxy=await this.resolveProxy(url);}catch{/* Fall back to a direct request. */}
-    for(const route of proxy?[proxy,undefined]:[undefined]){
+    const state={usedProxy:Boolean(proxy)};
+    {
       const signal=AbortSignal.timeout(15_000);
-      try{return await this.download(url,route,signal);}
-      catch(error){console.warn("Release manifest "+(route?"proxy":"direct")+": "+reason(error,signal));}
+      try{return await this.download(url,proxy,false,signal,state);}
+      catch(error){console.warn("Release manifest "+(state.usedProxy?"proxy":"direct")+": "+reason(error,signal));}
+    }
+    if(state.usedProxy){
+      const signal=AbortSignal.timeout(15_000);
+      try{return await this.download(url,undefined,true,signal,state);}
+      catch(error){console.warn("Release manifest direct: "+reason(error,signal));}
     }
   }
 
-  private async download(url:URL,proxy:URL|undefined,signal:AbortSignal){
+  private async download(url:URL,initialProxy:URL|undefined,forceDirect:boolean,signal:AbortSignal,state:{usedProxy:boolean}){
     const headers:Record<string,string>=this.etag?{"If-None-Match":this.etag}:{};
     for(let hop=0;hop<=5;hop++){
       if(url.protocol!=="https:" || url.username || url.password)throw new ProbeError("invalid_redirect");
-      // A redirect may cross a NO_PROXY boundary. A direct fallback stays direct.
-      const route=hop && proxy?await this.resolveProxy(url):proxy;
+      // A redirect may cross a NO_PROXY boundary in either direction. A direct fallback stays direct.
+      const route=forceDirect?undefined:hop?await Promise.resolve().then(()=>this.resolveProxy(url)).catch(()=>undefined):initialProxy;
+      if(route)state.usedProxy=true;
       const response=await this.get(url,{method:"GET",headers,signal,redirect:"manual"},route);
       if(response.status===304 && this.current)return this.current;
       if(response.status!==200){

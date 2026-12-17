@@ -24,6 +24,10 @@ const release={version:"0.8.0",tag:"v0.8.0",schemaVersion:LOCAL_SCHEMA_VERSION,r
 const getFeed=(m=release,options=settings)=>new ReleaseFeed(options,async()=>Response.json(m));
 const simple="检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。";
 const sync="检测到 Codex Remote MCP 有新版本，回复「更新」可自动升级。完成后在gemini页面打开左下角[设置] - [Developer Mode] - [Sync schema] 即可立刻生效";
+const localSync="检测到 Codex Remote MCP 有新版本（含工具参数变更），回复「更新」可自动升级。完成后请刷新或重连本地 MCP 客户端以同步最新工具定义。";
+const migrateOnly="检测到 Codex Remote MCP 有新版本（涉及配置迁移），回复「更新」可确认升级，升级后无需 Sync schema。";
+const localMigrateOnly="检测到 Codex Remote MCP 有新版本（涉及配置迁移），回复「更新」可确认升级。";
+const pausedLocal="检测到 Codex Remote MCP 有新版本，但本地代码存在未提交改动或自定义提交，已暂停自动更新（如需升级请手动合并）。";
 
 async function profileFixture(t){
   const fixture=configuredBridge(t);
@@ -167,9 +171,12 @@ test("release metadata, semver ordering, schema gates and locked deployment copy
   assert.throws(()=>compareVersions("1.02.3","1.2.3"));
   assert.equal(UPDATE_INTERVAL_MS,21600000);
   assert.deepEqual(releaseNotices(settings,m),[]);
-  for(const extra of [{requiresMigration:true},{schemaVersion:LOCAL_SCHEMA_VERSION + 1}]){
-    assert.equal(releaseNotices(settings,{...release,...extra})[0].message,sync);
-  }
+  assert.equal(releaseNotices(settings,{...release,schemaVersion:LOCAL_SCHEMA_VERSION + 1})[0].message,sync);
+  assert.equal(releaseNotices(settings,{...release,schemaVersion:LOCAL_SCHEMA_VERSION + 1},false,"local")[0].message,localSync);
+  assert.equal(releaseNotices(settings,{...release,requiresMigration:true})[0].message,migrateOnly);
+  assert.equal(releaseNotices(settings,{...release,requiresMigration:true},false,"local")[0].message,localMigrateOnly);
+  assert.equal(releaseNotices(settings,release,"DIRTY_WORKTREE")[0].code,"UPDATE_PAUSED_LOCAL_CHANGES");
+  assert.equal(releaseNotices(settings,release,"DIRTY_WORKTREE")[0].message,pausedLocal);
   assert.equal(releaseNotices(settings,release,true)[0].message,simple);
   const prompt=read("DEPLOY_PROMPT.md");
   const lines=prompt.split(/\r?\n/);
@@ -314,6 +321,13 @@ test("direct and bypass routes never duplicate a request; redirect exceptions an
   },createProxyResolver({HTTPS_PROXY:"proxy:80",no_proxy:"cdn.invalid"},"linux"));
   assert.deepEqual(await feed.refresh(),release);
   assert.deepEqual(routes,["proxy",undefined]);
+  const reverseRoutes=[];
+  const reverseFeed=new ReleaseFeed(settings,async(url,init,proxy)=>{
+    reverseRoutes.push(proxy?.hostname);
+    return url.hostname==="github.com"?new Response(null,{status:302,headers:{location:"https://cdn.invalid"}}):Response.json(release);
+  },createProxyResolver({HTTPS_PROXY:"proxy:80",no_proxy:"github.com"},"linux"));
+  assert.deepEqual(await reverseFeed.refresh(),release);
+  assert.deepEqual(reverseRoutes,[undefined,"proxy"]);
   let calls=0;
   const loop=new ReleaseFeed(settings,async()=>{calls++;return new Response(null,{status:302,headers:{location:"/again"}});});
   assert.equal(await loop.refresh(),undefined);
@@ -480,7 +494,7 @@ test("all four switch combinations separate network checks, notices, and automat
     db.close();
     assert.equal(requests,Number(auto||notify));
     assert.equal(updates,Number(auto));
-    assert.deepEqual(updater.notices().map(n=>n.message),notify?[simple]:[]);
+    assert.deepEqual(updater.notices().map(n=>n.message),notify?[auto?pausedLocal:simple]:[]);
     assert.deepEqual(releaseNotices(options,{...release,schemaVersion:LOCAL_SCHEMA_VERSION + 1}).map(n=>n.message),notify?[sync]:[]);
   }
 });
@@ -505,10 +519,10 @@ test("automatic updates wait for idle, back off after failure and never apply sc
   t.mock.timers.tick(UPDATE_INTERVAL_MS-30000);await tick();
   assert.equal(checks,2);
   assert.equal(runs,1);
-  for(const extra of [{schemaVersion:LOCAL_SCHEMA_VERSION + 1},{requiresMigration:true}]){
+  for(const [extra,expected] of [[{schemaVersion:LOCAL_SCHEMA_VERSION + 1},sync],[{requiresMigration:true},migrateOnly]]){
     remote={...release,...extra};
     t.mock.timers.tick(UPDATE_INTERVAL_MS);await tick();
-    assert.equal(updater.notices()[0].message,sync);
+    assert.equal(updater.notices()[0].message,expected);
     assert.equal(runs,1);
   }
 });
@@ -584,7 +598,7 @@ test("updater refuses non-repositories, dirty files, detached HEAD and divergent
   const local=git("rev-parse","HEAD");
   assert.equal((await apply()).status,"NON_FAST_FORWARD");
   assert.equal(git("rev-parse","HEAD"),local);
-  assert.deepEqual(calls,["run build"]);
+  assert.deepEqual(calls,[]);
 });
 
 test("updater rechecks eligibility and fast-forwards without installing when lock hash is unchanged",async t=>{
@@ -614,6 +628,7 @@ for(const stage of ["install","build","preflight"]){
       if(!failed && args.includes(stage))fail();
     });
     assert.equal(result.status,stage.toUpperCase()+"_FAILED");
+    assert.equal(result.requires_schema_sync,false);
     assert.equal(git("rev-parse","HEAD"),prev);
     assert.equal(git("status","--porcelain"),"");
     const install="install --no-audit --no-fund";
@@ -649,7 +664,9 @@ test("codex_start reports effective profiles and cached notices without waiting 
     const result=await start({});
     assert.equal(calls,1);
     assert.deepEqual(result.warnings,[]);
-    assert.deepEqual(result.notices,[{code:"UPDATE_REQUIRES_CONFIRMATION",message:sync}]);
+    assert.deepEqual(result.notices,[{code:"UPDATE_REQUIRES_CONFIRMATION",message:migrateOnly}]);
+    const localResult=await start({mode:"local"});
+    assert.deepEqual(localResult.notices,[{code:"UPDATE_REQUIRES_CONFIRMATION",message:localMigrateOnly}]);
     assert.deepEqual(Object.keys(result.profiles),Object.keys(defaults));
     for(const value of Object.values(result.profiles)){
       assert.deepEqual(value,{model:"account-default",reasoningEffort:"medium"});
@@ -664,7 +681,23 @@ test("missing tags and failed fetch restore the old build without installing dep
   git("remote","remove","origin");
   assert.equal((await apply()).status,"FETCH_FAILED");
   assert.equal(git("rev-parse","HEAD"),prev);
-  assert.deepEqual(calls,["run build","run build"]);
+  assert.deepEqual(calls,[]);
+});
+
+test("post-merge failure skips hard rollback if user modified files during build",async t=>{
+  const {cwd,git,target,apply}=tempRepo(t);
+  const file=path.join(cwd,"package.json");
+  const feed=getFeed({...release,schemaVersion:LOCAL_SCHEMA_VERSION + 1});
+  const result=await apply(undefined,feed,false,async args=>{
+    if(args.includes("build")){
+      fs.writeFileSync(file,"user concurrent edit");
+      throw Error("build failed");
+    }
+  });
+  assert.equal(result.status,"ROLLBACK_SKIPPED");
+  assert.equal(result.requires_schema_sync,false);
+  assert.equal(git("rev-parse","HEAD"),target);
+  assert.equal(fs.readFileSync(file,"utf8"),"user concurrent edit");
 });
 
 test("an edit made during manifest download is retained and stops the update",async t=>{

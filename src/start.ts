@@ -93,7 +93,7 @@ function outlineTurn(turn:Turn){
 
 const pageChars=10000;
 async function historyPage(turns:AsyncIterable<Turn>|Turn[],offset:number){
-  const messages:{turn_id:string;turn_status:string;role:string;text:string}[]=[];
+  const messages:{turn_id:string;turn_status:string;role:string;phase?:string;text:string}[]=[];
   let position=0, end=offset, pageFull=false;
   for await(const turn of turns) {
     for(const item of messagesIn(turn)) {
@@ -111,7 +111,7 @@ async function historyPage(turns:AsyncIterable<Turn>|Turn[],offset:number){
         else if(/[\uD800-\uDBFF]/.test(chunk.at(-1)??""))length--;
       }
       const text=chunk.slice(0,length);
-      messages.push({turn_id:turn.id,turn_status:turn.status,role:item.type==="userMessage"?"user":"assistant",text});
+      messages.push({turn_id:turn.id,turn_status:turn.status,role:item.type==="userMessage"?"user":"assistant",...(item.type==="agentMessage" && item.phase ? {phase:item.phase} : {}),text});
       end+=text.length;
       pageFull=begin+length<body.length || messages.length>=60 || end-offset>=pageChars;
     }
@@ -195,7 +195,7 @@ export function createGetProject(executable:string) {
   };
 }
 export type ProjectTool = ReturnType<typeof createGetProject>;
-export function createStart(executable:string,readNotices:()=>{code:string;message:string}[]=()=>[]) {
+export function createStart(executable:string,readNotices:(mode?:RuleMode)=>{code:string;message:string}[]=()=>[]) {
   return async (input:StartInput,signal?:AbortSignal) => {
     const catalog=projectCatalog();
     const {projects,byName,warning}=catalog;
@@ -204,7 +204,7 @@ export function createStart(executable:string,readNotices:()=>{code:string;messa
     if (input.repo !== undefined && !selected && !projectless) throw new Error("UNKNOWN_REPO");
     const mode:RuleMode = input.mode ?? "chat";
     // Snapshot cached notices; a missing manifest is fetched in the background.
-    const config=profiles(),pending=readNotices();
+    const config=profiles(),pending=readNotices(mode);
     let models:Awaited<ReturnType<typeof modelCatalog>>=[];
     const result = {
       ...(pending.length ? {notices:pending} : {}),
