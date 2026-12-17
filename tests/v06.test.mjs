@@ -212,31 +212,83 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
   assert.ok(view.canvas_html.includes(view.view_url));
   assert.equal(view.items.length, 2);
 
-  // Fetch /v/:id HTML & security headers
+  // Fetch /v/:id HTML & security/cache headers
   const pageRes = await fetch(origin + "/v/" + view.view_id);
   assert.equal(pageRes.status, 200);
   assert.equal(pageRes.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(pageRes.headers.get("cache-control"), "private, no-store");
   assert.ok(pageRes.headers.get("content-security-policy").includes("frame-ancestors *"));
   const pageHtml = await pageRes.text();
   assert.ok(pageHtml.includes("图1说明"));
 
+  // Versioned static viewer assets: exact 16-char hash -> immutable; anything else -> private, no-cache
+  const cssVer = /\/assets\/viewer\.css\?v=([0-9a-f]{16})/.exec(pageHtml)?.[1];
+  const jsVer = /\/assets\/viewer\.js\?v=([0-9a-f]{16})/.exec(pageHtml)?.[1];
+  assert.ok(cssVer, "expected 16-char viewer.css version hash");
+  assert.ok(jsVer, "expected 16-char viewer.js version hash");
+  for (const [assetName, ver] of [["viewer.css", cssVer], ["viewer.js", jsVer]]) {
+    const immRes = await fetch(`${origin}/assets/${assetName}?v=${ver}`);
+    assert.equal(immRes.status, 200);
+    assert.equal(immRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(immRes.headers.get("etag"), `"${ver}"`);
+    const body = Buffer.from(await immRes.arrayBuffer());
+    assert.equal(createHash("sha256").update(body).digest("hex").slice(0, 16), ver);
+
+    const headRes = await fetch(`${origin}/assets/${assetName}?v=${ver}`, { method: "HEAD" });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(headRes.headers.get("etag"), `"${ver}"`);
+    assert.equal((await headRes.text()).length, 0);
+
+    const rawGet = (urlPath, headers = {}) => new Promise((resolve, reject) => {
+      const req = httpRequest(origin + urlPath, { method: "GET", headers }, res => {
+        res.resume();
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+
+    const imm304 = await rawGet(`/assets/${assetName}?v=${ver}`, { "if-none-match": `"${ver}"` });
+    assert.equal(imm304.status, 304);
+    assert.equal(imm304.headers["cache-control"], "public, max-age=31536000, immutable");
+    assert.equal(imm304.headers["etag"], `"${ver}"`);
+
+    for (const q of ["", "?v=", "?v=0", "?v=null", "?v=0000000000000000", `?v=${ver}&v=${ver}`, `?v=${ver}&x=1`]) {
+      const ncRes = await fetch(`${origin}/assets/${assetName}${q}`);
+      assert.equal(ncRes.status, 200);
+      assert.equal(ncRes.headers.get("cache-control"), "private, no-cache");
+      assert.equal(ncRes.headers.get("etag"), `"${ver}"`);
+    }
+
+    const nc304 = await rawGet(`/assets/${assetName}`, { "if-none-match": `"${ver}"` });
+    assert.equal(nc304.status, 304);
+    assert.equal(nc304.headers["cache-control"], "private, no-cache");
+    assert.equal(nc304.headers["etag"], `"${ver}"`);
+  }
+
   // Fetch /f/:id/:idx full, HEAD, ETag 304, Range 206, 416, download=1
   const fullRes = await fetch(origin + "/f/" + view.view_id + "/1");
   assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers.get("cache-control"), "private, max-age=0, must-revalidate, no-transform");
   assert.equal(await fullRes.text(), "hello world 0123456789");
   assert.ok(fullRes.headers.get("content-security-policy").includes("sandbox"));
   const etag = fullRes.headers.get("etag");
   assert.equal((await fetch(origin + "/f/" + view.view_id + "/1", { method: "HEAD" })).status, 200);
-  assert.equal((await fetch(origin + "/f/" + view.view_id + "/1", { headers: { "if-none-match": etag } })).status, 304);
+  const f304 = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { "if-none-match": etag } });
+  assert.equal(f304.status, 304);
+  assert.equal(f304.headers.get("cache-control"), "private, max-age=0, must-revalidate, no-transform");
 
   const r1 = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { range: "bytes=0-4" } });
   assert.equal(r1.status, 206);
+  assert.equal(r1.headers.get("cache-control"), "private, max-age=0, must-revalidate, no-transform");
   assert.equal(await r1.text(), "hello");
   const r2 = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { range: "bytes=-5" } });
   assert.equal(r2.status, 206);
   assert.equal(await r2.text(), "56789");
   const rBad = await fetch(origin + "/f/" + view.view_id + "/1", { headers: { range: "bytes=999-1000" } });
   assert.equal(rBad.status, 416);
+  assert.equal(rBad.headers.get("cache-control"), "private, max-age=0, must-revalidate, no-transform");
 
   const dl = await fetch(origin + "/f/" + view.view_id + "/0?download=1");
   assert.ok(dl.headers.get("content-disposition").startsWith("attachment;"));
@@ -244,6 +296,7 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
   // Batch ZIP download (/z/:id) returns valid STORE ZIP containing both files
   const zipRes = await fetch(origin + "/z/" + view.view_id);
   assert.equal(zipRes.status, 200);
+  assert.equal(zipRes.headers.get("cache-control"), "private, no-store");
   assert.equal(zipRes.headers.get("content-type"), "application/zip");
   const zipBuf = Buffer.from(await zipRes.arrayBuffer());
   assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
@@ -254,6 +307,8 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
   // PDF.js static asset check
   const pdfJs = await fetch(origin + "/assets/pdfjs/build/pdf.min.mjs");
   assert.equal(pdfJs.status, 200);
+  assert.ok(pdfJs.headers.get("cache-control").includes("max-age=31536000"));
+  assert.ok(pdfJs.headers.get("cache-control").includes("immutable"));
 
   // Delete one file on disk -> /v/:id still 200 with exists:false & preserved caption, /f returns 404
   fs.unlinkSync(path.join(root, "notes.txt"));
@@ -262,7 +317,9 @@ test("repo_preview, /v/:id, /f/:id/:idx Range/HEAD/ETag, missing-file degradatio
   assert.equal(dataJson.items[0].exists, true);
   assert.equal(dataJson.items[1].exists, false);
   assert.equal(dataJson.items[1].caption, "文本说明");
-  assert.equal((await fetch(origin + "/f/" + view.view_id + "/1")).status, 404);
+  const missingFile = await fetch(origin + "/f/" + view.view_id + "/1");
+  assert.equal(missingFile.status, 404);
+  assert.equal(missingFile.headers.get("cache-control"), "private, no-store");
 
   // [[PREVIEW_FILE]] auto-attached in codex_review result
   const rev = await rpcCall(origin, token, "tools/call", { name: "codex_review", arguments: { repo: "pic", prompt: "go" } });

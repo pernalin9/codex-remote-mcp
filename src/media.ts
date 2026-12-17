@@ -282,11 +282,13 @@ function writeSingleMultipartStream(req: Request, boundary: string, destPath: st
   });
 }
 
-function renderViewerHtml(data: unknown, title: string, cssVer: string, jsVer: string): string {
+function renderViewerHtml(data: unknown, title: string, cssVer: string | null, jsVer: string | null): string {
+  const cssHref = cssVer ? `/assets/viewer.css?v=${cssVer}` : "/assets/viewer.css";
+  const jsHref = jsVer ? `/assets/viewer.js?v=${jsVer}` : "/assets/viewer.js";
   return `<!doctype html><html lang="zh" data-theme="light"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)}</title>
-<link rel="stylesheet" href="/assets/viewer.css?v=${cssVer}">
+<link rel="stylesheet" href="${cssHref}">
 </head><body>
 <div class="studio" id="studio-root">
   <header class="toolbar" id="studio-toolbar">
@@ -300,7 +302,7 @@ function renderViewerHtml(data: unknown, title: string, cssVer: string, jsVer: s
   </div>
 </div>
 <script type="application/json" id="view-data">${safeJsonScript(data)}</script>
-<script type="module" src="/assets/viewer.js?v=${jsVer}"></script>
+<script type="module" src="${jsHref}"></script>
 </body></html>`;
 }
 
@@ -311,18 +313,41 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
   ].join(";"));
 
   const assetsDir = fileURLToPath(new URL("../assets/", import.meta.url));
-  const assetVersion = (name: string) => {
-    try { return createHash("sha256").update(fs.readFileSync(path.join(assetsDir, name))).digest("hex").slice(0, 8); }
-    catch { return "0"; }
+  type AssetSnapshot = { mtimeMs: number; size: number; version: string; body: Buffer };
+  const assetCache = new Map<string, AssetSnapshot>();
+  const getAsset = (name: string): AssetSnapshot | null => {
+    const filePath = path.join(assetsDir, name);
+    try {
+      const stat = fs.statSync(filePath);
+      const cached = assetCache.get(name);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+      const body = fs.readFileSync(filePath);
+      const version = createHash("sha256").update(body).digest("hex").slice(0, 16);
+      const snap: AssetSnapshot = { mtimeMs: stat.mtimeMs, size: stat.size, version, body };
+      assetCache.set(name, snap);
+      return snap;
+    } catch {
+      assetCache.delete(name);
+      return null;
+    }
   };
-  app.get("/assets/viewer.css", (_req, res) => {
-    res.set("Cache-Control", "private, no-cache");
-    res.type("css").sendFile("viewer.css", { root: assetsDir });
-  });
-  app.get("/assets/viewer.js", (_req, res) => {
-    res.set("Cache-Control", "private, no-cache");
-    res.type("application/javascript").sendFile("viewer.js", { root: assetsDir });
-  });
+  const serveViewerAsset = (name: string, contentType: string) => (req: Request, res: Response) => {
+    const asset = getAsset(name);
+    if (!asset) {
+      res.set("Cache-Control", "private, no-store").sendStatus(404);
+      return;
+    }
+    const queryKeys = Object.keys(req.query);
+    const matched = queryKeys.length === 1 && typeof req.query.v === "string" && req.query.v === asset.version;
+    res.set({
+      "Cache-Control": matched ? "public, max-age=31536000, immutable" : "private, no-cache",
+      "ETag": `"${asset.version}"`,
+      "Last-Modified": new Date(asset.mtimeMs).toUTCString()
+    });
+    res.type(contentType).send(asset.body);
+  };
+  app.get("/assets/viewer.css", serveViewerAsset("viewer.css", "css"));
+  app.get("/assets/viewer.js", serveViewerAsset("viewer.js", "application/javascript"));
 
   try {
     const pdfPkg = fileURLToPath(import.meta.resolve("pdfjs-dist/package.json"));
@@ -340,7 +365,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
     const t = nowSec();
     if (t >= missUntil) { missCount = 0; missUntil = t + 60; }
     if (++missCount > 60) {
-      res.set("Retry-After", String(Math.max(1, missUntil - t)));
+      res.set({ "Retry-After": String(Math.max(1, missUntil - t)), "Cache-Control": "private, no-store" });
       res.status(429).json({ error: "rate_limited" });
       return false;
     }
@@ -502,7 +527,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       : undefined;
     if (!row || !exposedDirectory(row.root) || isProjectlessDirectory(row.root)) {
       if (!checkMissBudget(res)) return;
-      res.status(404).type("text/plain").send("View not found");
+      res.set("Cache-Control", "private, no-store").status(404).type("text/plain").send("View not found");
       return;
     }
     const stored = JSON.parse(row.items_json) as StoredItem[];
@@ -523,8 +548,8 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
     res.type("html").send(renderViewerHtml(
       { view_id: row.id, view_url: `${base}/v/${row.id}`, zip_url: existingCount >= 2 ? `/z/${row.id}` : null, title: row.title, items },
       viewTitle,
-      assetVersion("viewer.css"),
-      assetVersion("viewer.js")
+      getAsset("viewer.css")?.version ?? null,
+      getAsset("viewer.js")?.version ?? null
     ));
   });
 
@@ -535,7 +560,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       : undefined;
     if (!row || !exposedDirectory(row.root) || isProjectlessDirectory(row.root)) {
       if (!checkMissBudget(res)) return;
-      res.status(404).json({ error: "not_found" });
+      res.set("Cache-Control", "private, no-store").status(404).json({ error: "not_found" });
       return;
     }
     const stored = JSON.parse(row.items_json) as StoredItem[];
@@ -567,7 +592,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
         }
       }
       if (!opened.length) {
-        res.status(404).json({ error: "not_found" });
+        res.set("Cache-Control", "private, no-store").status(404).json({ error: "not_found" });
         return;
       }
       const zipBase = (row.title || row.id).replace(/[\\/:*?"<>|]/g, "_").slice(0, 80) || row.id;
@@ -601,7 +626,7 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       res.end(zipEocd(opened.length, cdBuf.length, offset));
     } catch (err) {
       const code = err instanceof Error && err.message === "zip_too_large" ? "file_too_large" : "zip_failed";
-      if (!res.headersSent) res.status(code === "file_too_large" ? 413 : 500).json({ error: code });
+      if (!res.headersSent) res.set("Cache-Control", "private, no-store").status(code === "file_too_large" ? 413 : 500).json({ error: code });
       else res.destroy();
     } finally {
       for (const entry of opened) {
@@ -619,21 +644,21 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
       : undefined;
     if (!row || !exposedDirectory(row.root) || isProjectlessDirectory(row.root)) {
       if (!checkMissBudget(res)) return;
-      res.status(404).json({ error: "not_found" });
+      res.set("Cache-Control", "private, no-store").status(404).json({ error: "not_found" });
       return;
     }
     const stored = JSON.parse(row.items_json) as StoredItem[];
     const item = stored[idx];
     if (!item) {
       if (!checkMissBudget(res)) return;
-      res.status(404).json({ error: "not_found" });
+      res.set("Cache-Control", "private, no-store").status(404).json({ error: "not_found" });
       return;
     }
     let opened: { fd: number; stat: fs.Stats; real: string };
     try {
       opened = openRegularFile(row.root, item.path, MAX_STREAM_BYTES);
     } catch {
-      res.status(404).json({ error: "not_found" });
+      res.set("Cache-Control", "private, no-store").status(404).json({ error: "not_found" });
       return;
     }
     const { fd, stat } = opened;
