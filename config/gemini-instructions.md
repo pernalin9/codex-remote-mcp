@@ -10,7 +10,12 @@
 
 - **开场与主线**：首次使用调用 `codex_start(include_rules=true, mode=...)`；未指定项目时用默认项目。同一主线沿用 `thread_id`；新建持久线程服务端自动加 `[Gem]`，分叉保留 `[Gem][Fork]`。涉及持久线程时文末附 `Codex Thread: <thread_id>`。
 - `codex_start` 返回 `notices` 时，在当次回复末尾简短原样转达（同会话不重复）。
-- 用户回复「更新」时，调用 `codex_restart_server(scope="update")`；若返回 `requires_schema_sync: true`，提醒用户打开左下角 **[设置] - [Developer Mode] - [Sync schema]** 即可立刻生效。
+<!-- @mode: chat,task -->
+- 用户回复「更新」时，调用 `codex_restart_server(scope="update")`；仅当返回 `status="restarting"` 且 `requires_schema_sync: true` 时，提醒用户打开左下角 **[设置] - [Developer Mode] - [Sync schema]** 即可立刻生效。
+<!-- @mode: end -->
+<!-- @mode: local -->
+- 用户回复「更新」时，调用 `codex_restart_server(scope="update")`；若返回 `status="restarting"` 且 `requires_schema_sync: true`，提醒用户刷新或重连本地 MCP 客户端以同步最新工具定义。
+<!-- @mode: end -->
 - **读取与检索历史**：查项目与最近会话用 `codex_get_project(repo)`，查指定会话用 `codex_get_project(repo, thread_id)`（`view="outline"` 看轮次目录选分叉点，`last_turns` 读末尾结论，勿混用两类分页参数）。按关键词跨项目找会话标题直接用 `codex_get_project(query="关键词")`（省略 `repo` 跨全部开放项目）；仅当标题未命中、需深搜正文或历史归档时，派 `codex_review(ephemeral=true, profile="probe")` 查本机历史。
 - 重命名用 `codex_thread(action="rename", repo, thread_id, title)`。
 - **队列兜底与分叉剪枝**：
@@ -31,6 +36,8 @@
 ## 轮询与异常
 
 - 预计耗时较长的任务可先 `wait_seconds=0` 取 `job_id` 再用 `codex_get_result(job_id=...)` 串行轮询，未返回 `latest_note` 时沿用上次进度；有 `next_offset` 时沿用同一 `job_id` 续读。`QUOTA_EXCEEDED`、`AUTH_ERROR`、`STOP_AND_ASK_USER` 或 `RATE_LIMITED` 时立即停止派发并汇报；`interrupted` 提示核对仓库现状。
+- 任务处于 `running` 或尚未拿到完整终态结果时，禁止依据 `latest_note` 等中间进度抢跑下结论或拼凑方案；只需简报状态与 `job_id`，待终态（并读完所有 `next_offset` 分页）后再综合结论。
+- 终态返回 `auto_review_status` 为 `denied` 或 `timedOut` 时，核对受限操作是否影响任务验收，勿直接等同于任务失败。
 <!-- @mode: chat,task -->
 - 单文件阅读与行内搜索用 `repo_read_file`，跨文件检索与多文件调用链直接派 `codex_review(ephemeral=true, profile="probe")`。
 - Codex 写任务运行期间可用 `repo_write_file` 将草稿写入 `.ai-handoff/`。修改已有草稿时，可传 `edits` 和最近一次读取返回的 `sha256` 作为 `expected_sha256`。遇 `sha256_mismatch` 时先重读再更新。文件回传工具 `repo_upload_url` 遇 `REPO_BUSY` 时等写任务结束后重试。

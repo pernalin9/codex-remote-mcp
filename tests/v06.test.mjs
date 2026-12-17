@@ -71,6 +71,10 @@ test("mode-sliced workflow rules preserve unmarked text and slice chat/task/loca
   fs.copyFileSync(new URL("../config/user-instructions.example.md",import.meta.url),path.join(config,"user-instructions.md"));
   const { sliceByMode, readWorkflowRules } = await fixture("config");
   assert.equal(sliceByMode("plain\r\ntext", "local"), "plain\r\ntext");
+  const crlfSliced = sliceByMode("A\r\n<!-- @mode: chat -->\r\nCHAT\r\n<!-- @mode: end -->\r\n\r\n<!-- @mode: task -->\r\nTASK\r\n<!-- @mode: end -->\r\n\r\nB\r\n", "local");
+  assert.doesNotMatch(crlfSliced, /\n{3,}|\r/);
+  assert.ok(!readWorkflowRules("local").text.includes("本文件为个人自定义协作规则"));
+  assert.ok(!readWorkflowRules("local").text.includes("[Developer Mode] - [Sync schema]"));
   const sample = "CORE\n<!-- @mode: chat -->\nCHAT_ONLY\n<!-- @mode: end -->\n<!-- @mode: task,local -->\nTASK_LOCAL\n<!-- @mode: end -->";
   assert.ok(sliceByMode(sample, "chat").includes("CHAT_ONLY"));
   assert.ok(!sliceByMode(sample, "chat").includes("TASK_LOCAL"));
@@ -113,7 +117,7 @@ test("OAuth accepts RFC 8252 loopback redirect URIs and rejects arbitrary origin
   ]);
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "ok", truncated: false }),
+  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "ok\n[[PREVIEW_FILE: notes.txt | should skip]]", truncated: false }),
     createStart(process.execPath), createGetProject(process.execPath), threadManagement(process.execPath));
   const origin = await startServer(app, t);
 
@@ -154,6 +158,7 @@ test("ATTACH_FILE and PREVIEW_FILE prefer exact paths, infer one project and rej
     if(!expected){
       assert.equal(item.skipped_reason,"not_found");
       assert.equal(job.shared_preview,undefined);
+      assert.equal(job.skipped_previews[0].skipped_reason,"not_found");
     }else{
       assert.equal(item.path,expected);
       assert.equal(job.shared_preview.items[0].path,expected);
@@ -315,7 +320,7 @@ test("private pipe /mcp/local exposes trimmed 8-tool local set and is unreachabl
   ]);
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "ok", truncated: false }),
+  const app = createApp(db, issuer, async () => ({ thread_id: "t1", final_response: "ok\n[[PREVIEW_FILE: notes.txt | should skip]]", truncated: false }),
     createStart(process.execPath), createGetProject(process.execPath), threadManagement(process.execPath));
   const origin = await startServer(app, t);
 
@@ -358,9 +363,20 @@ test("private pipe /mcp/local exposes trimmed 8-tool local set and is unreachabl
   assert.deepEqual(names,["codex_cancel_task","codex_execute","codex_get_project","codex_get_result","codex_restart_server","codex_review","codex_start","codex_thread"]);
   assert.ok(JSON.stringify(listed.body.result.tools).length<10375);
   assert.ok(!names.some(n => n.startsWith("repo_")));
+  const ann = name => listed.body.result.tools.find(t => t.name === name).annotations;
+  for (const name of ["codex_execute", "codex_cancel_task", "codex_restart_server", "codex_thread"]) {
+    assert.equal(ann(name).readOnlyHint, false, name);
+  }
+  for (const name of ["codex_start", "codex_get_project", "codex_get_result", "codex_review"]) {
+    assert.equal(ann(name).readOnlyHint, true, name);
+  }
 
   const started = await pipeRpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "codex_start", arguments: { repo: "pic" } } });
   assert.equal(started.body.result.structuredContent.mode, "local");
   const project = await pipeRpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "codex_get_project", arguments: { repo: "pic" } } });
   assert.equal(JSON.parse(project.body.result.content[0].text).name, "Picsort");
+  const localReview = await pipeRpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "codex_review", arguments: { repo: "pic", prompt: "local check" } } });
+  const localOut = JSON.parse(localReview.body.result.content[0].text);
+  assert.equal(localOut.shared_preview, undefined);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media_views").get().n, 0);
 });

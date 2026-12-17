@@ -74,7 +74,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
     if(!last_turn_id)throw Error("INVALID_FORK_REQUEST");
     return jobs.mutate(extra.signal,signal=>manage.fork({...thread,last_turn_id},signal));
   }));
-  server.registerTool("codex_review",{description:"提交只读评审。",inputSchema:z.object({...input,ephemeral:z.boolean().optional().describe("临时评审，不传 thread_id")}).strict(),annotations:annotations("只读评审",true,false,false,true)},args=>safe(()=>jobs.submit("review",{...args,autoReview:full,allow_queue: full ? args.allow_queue : false})));
+  server.registerTool("codex_review",{description:"提交只读评审。",inputSchema:z.object({...input,ephemeral:z.boolean().optional().describe("临时评审，不传 thread_id")}).strict(),annotations:annotations("只读评审",true,false,false,true)},args=>safe(()=>jobs.submit("review",{...args,autoReview:full,allow_queue: full ? args.allow_queue : false,allow_preview:!localOnly,include_marker_hints:!localOnly})));
   server.registerTool("codex_execute",{description:"执行已授权的写任务。",inputSchema:{
     ...input,
     allow_parallel:z.boolean().default(false).describe("明确授权同仓并发"),
@@ -84,7 +84,7 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       last_turn_id:z.string().min(1).max(128).describe("含该已完成轮次"),
       title:namedThread.title
     }).optional().describe("分叉执行，需 repo，勿传顶层线程和标题")
-  },annotations:annotations("执行修改",true,true,false,true)},args=>safe(()=>{access();return jobs.submit("execute",args);}));
+  },annotations:annotations("执行修改",!localOnly,true,false,true)},args=>safe(()=>{access();return jobs.submit("execute",{...args,allow_preview:!localOnly,include_marker_hints:!localOnly});}));
   const id={job_id:z.string().uuid().describe("任务 ID")};
   server.registerTool("codex_get_result",{
     description:"按 job_id 查结果，省略则列最近任务。",
@@ -97,12 +97,12 @@ export function registerTools(server:McpServer,jobs:Jobs,start:StartTool,full:bo
       limit:z.number().int().min(1).max(30).default(10).describe("列表条数")
     },annotations:annotations("查询任务",true)
   },a=>safe(()=>a.job_id ? jobs.get(a.job_id,a.wait_seconds,a.offset) : jobs.list(a.limit,a.thread_id,a.repo)));
-  server.registerTool("codex_cancel_task",{description:"中止指定任务。",inputSchema:id,annotations:annotations("中止任务",true,true,false)},args=>safe(()=>{access();return jobs.cancel(args.job_id);}));
+  server.registerTool("codex_cancel_task",{description:"中止指定任务。",inputSchema:id,annotations:annotations("中止任务",!localOnly,true,false)},args=>safe(()=>{access();return jobs.cancel(args.job_id);}));
   server.registerTool("codex_restart_server",{description:"重启 Codex、桥接或升级桥接。",inputSchema:{
     force:z.boolean().default(false).describe("先中止在途任务"),
     scope:z.enum(["codex","bridge","update"]).default("codex").describe("重启范围"),
     idempotency_key:str.optional().describe("重试复用同一键")
-  },annotations:annotations("重启服务",true,true,false)},args=>safe(async()=>{access();
+  },annotations:annotations("重启服务",!localOnly,true,false)},args=>safe(async()=>{access();
     if(args.scope==="update"){
       if(!update)throw Error("UPDATE_UNAVAILABLE");
       return update(args.force,args.idempotency_key);

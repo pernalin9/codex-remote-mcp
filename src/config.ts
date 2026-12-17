@@ -31,7 +31,7 @@ export function sliceByMode(raw: string, mode: RuleMode): string {
     const list = modes.split(",").map(m => m.trim().toLowerCase()).filter(Boolean);
     return list.includes(mode) ? body.trim() : "";
   });
-  return sliced.replace(/\n{3,}/g, "\n\n").trim() + "\n";
+  return sliced.replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
 }
 
 export function parseRules(raw: string) {
@@ -48,7 +48,7 @@ export function readWorkflowRules(mode: RuleMode = "chat") {
   const system = parseRules(sliceByMode(systemRules(), mode));
   let user = "";
   try {
-    user = sliceByMode(userRules(), mode);
+    user = sliceByMode(userRules(), mode).replace(/<!--\s*本文件为个人自定义协作规则[\s\S]*?-->\r?\n?/g, "");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
