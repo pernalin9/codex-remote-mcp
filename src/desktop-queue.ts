@@ -12,7 +12,7 @@ import type {ThreadReadResponse} from "./generated/app-server-schema/v2/ThreadRe
 import type {ThreadTurnsListResponse} from "./generated/app-server-schema/v2/ThreadTurnsListResponse";
 
 export const trackingLimitMs=30*60_000;
-export type Delivery={client_id:string;thread_id:string;anchor:string;cwd:string;model:string;started:number;projectless?:boolean};
+export type Delivery={client_id:string;thread_id:string;anchor:string;cwd:string;model:string;started:number;projectless?:boolean;allow_preview?:boolean};
 type Callbacks={record:(d:Delivery)=>void;phase:(phase:string,turnId?:string)=>void};
 type SandboxPolicy={type?:unknown;network_access?:unknown;networkAccess?:unknown;writable_roots?:unknown;writableRoots?:unknown;exclude_tmpdir_env_var?:unknown;excludeTmpdirEnvVar?:unknown;exclude_slash_tmp?:unknown;excludeSlashTmp?:unknown};
 type PermissionEntry={access?:unknown;path?:{type?:unknown;path?:unknown;value?:{kind?:unknown}}};
@@ -161,7 +161,15 @@ export function queuedTurnResult(turn:ThreadTurnsListResponse["data"][number],d:
   if(typeof turn.completedAt==="number" && (turn.status==="failed" || turn.status==="interrupted"))throw Error("QUEUE_TURN_"+turn.status.toUpperCase());
 }
 export function turnText(input:Review){
-  return input.prompt+(input.parallelContext?.()??"")+"\n\nIf a file excerpt would help, optionally include [[ATTACH_FILE: relative/path:start-end]] on its own line.\nIf a generated or referenced media/document file should be previewed or downloaded by the user, optionally include [[PREVIEW_FILE: relative/path | optional caption]] on its own line.";
+  const base=input.prompt+(input.parallelContext?.()??"");
+  if(input.include_marker_hints===false)return base;
+  const lines=[
+    "- [[ATTACH_FILE: relative/path:start-end]] (max 3 files, <=200 lines each, <=18000 chars total)"
+  ];
+  if(input.allow_preview!==false && !input.projectless){
+    lines.push("- [[PREVIEW_FILE: relative/path | optional caption]] (for user media/document preview or download, max 8 files)");
+  }
+  return base+"\n\nOptional markers (must be unindented on their own line):\n"+lines.join("\n");
 }
 export function desktopQueue(exe:string){
   return {
@@ -186,7 +194,7 @@ export function desktopQueue(exe:string){
           (input.network_access===true && policy?.networkAccess===false))throw Error("QUEUE_NOT_SUBMITTED");
         // Verify this CLI actually supports the queue before recording a send.
         await rpc.request("thread/queue/list",{threadId,limit:1});
-        const delivery:Delivery={client_id:id,thread_id:threadId,cwd,model:thread.model||profile.model,anchor:latest?.id??"",started:Date.now(),...(projectless ? {projectless:true} : {})};
+        const delivery:Delivery={client_id:id,thread_id:threadId,cwd,model:thread.model||profile.model,anchor:latest?.id??"",started:Date.now(),...(projectless ? {projectless:true} : {}),...(input.allow_preview===false ? {allow_preview:false} : {})};
         signal.throwIfAborted();
         // Commit intent before the only send. Loss of the acknowledgement always
         // leads to read-only reconciliation using the same client message ID.

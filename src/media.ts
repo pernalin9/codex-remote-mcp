@@ -416,14 +416,18 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
   function previewAttachments(root: string, text: string, defaultTitle?: string) {
     if (isProjectlessDirectory(root)) return undefined;
     const items: MediaItemInput[] = [];
+    const skipped: { path: string; skipped_reason: string }[] = [];
     const seen = new Set<string>();
     for (const match of text.matchAll(/^\[\[PREVIEW_FILE:\s*([^\r\n\]]+?)\]\]\s*$/gm)) {
-      if (items.length >= 8) break;
       const raw = match[1].trim();
       const sep = raw.indexOf("|");
       const filePart = (sep >= 0 ? raw.slice(0, sep) : raw).trim();
       const caption = sep >= 0 ? raw.slice(sep + 1).trim().slice(0, 500) : undefined;
       if (!filePart) continue;
+      if (items.length >= 8) {
+        if (skipped.length < 10) skipped.push({ path: filePart, skipped_reason: "budget_exceeded" });
+        continue;
+      }
       try {
         const normalized = resolveAttachmentPath(root, filePart);
         const key = process.platform === "win32" ? normalized.toLowerCase() : normalized;
@@ -432,13 +436,16 @@ export function installMedia(app: express.Express, db: DatabaseSync, base: strin
         fs.closeSync(fd);
         seen.add(key);
         items.push(caption ? { path: normalized, caption } : { path: normalized });
-      } catch { /* skip invalid or missing files gracefully */ }
+      } catch (err) {
+        if (skipped.length < 10) skipped.push({ path: filePart, skipped_reason: fileError(err) });
+      }
     }
-    if (!items.length) return undefined;
+    if (!items.length) return skipped.length ? { skipped } : undefined;
     try {
-      return createMediaView(root, items, defaultTitle);
-    } catch {
-      return undefined;
+      return { preview: createMediaView(root, items, defaultTitle), ...(skipped.length ? { skipped } : {}) };
+    } catch (err) {
+      if (skipped.length < 10) skipped.push({ path: items[0].path, skipped_reason: fileError(err) });
+      return { skipped };
     }
   }
 

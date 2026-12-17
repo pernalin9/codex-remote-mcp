@@ -7,6 +7,7 @@ import {ReviewError,type Reviewer,type Review} from "./app-server-client.js";
 import {directoryKey,diskPathKey,isProjectlessDirectory,isProjectlessRepo,PROJECTLESS_REPO,projectCatalog,resolveProjectPath,selectedProject} from "./projects.js";
 import {resetCodexServers} from "./stdio.js";
 import {attachments,resolveLocalImages} from "./file-ops.js";
+import {fittingPrefix,maxToolResponseBytes,toolResponse,toolResponseBytes} from "./tool-response.js";
 
 import type {ThreadManagement} from "./thread-management.js";
 import type {Delivery} from "./desktop-queue.js";
@@ -110,23 +111,40 @@ export class Jobs {
       };
     }
     if(result.queue_delivery){result.client_message_id=result.queue_delivery.client_id;delete result.queue_delivery;}
-    if (typeof result.final_response==="string") {
-      const full=result.final_response;
-      const end=Math.min(full.length,offset+12000);
-      result.final_response=full.slice(offset,end);
-      result.next_offset=end<full.length?end:null;
-      if(result.truncated && !result.turn_id) result.legacy_truncated=true;
-      result.truncated=Boolean(result.truncated || end<full.length);
-      if(offset) { delete result.attached_files; delete result.shared_preview; }
+    const base={phase:r.status==="running"?"starting":r.status,last_activity_at:r.ended??r.started,...metadata,job_id:id,thread_id:metadata?.thread_action==="new_ephemeral"?null:r.thread,status:r.status,mode:r.mode,elapsed_ms:(r.ended??Date.now())-r.started,...result};
+    if (typeof base.final_response==="string") {
+      const full=base.final_response;
+      const wasLegacyTruncated=Boolean(base.truncated && !base.turn_id);
+      if(offset) { delete base.attached_files; delete base.shared_preview; delete base.skipped_previews; }
+      const envelope=()=>({...base,final_response:"",next_offset:full.length,truncated:true});
+      let remaining=maxToolResponseBytes-1024-toolResponseBytes(toolResponse(envelope()));
+      if(remaining<16*1024 && Array.isArray(base.attached_files)){
+        base.attached_files=base.attached_files.map((item:Record<string,unknown>)=>
+          "content" in item ? {path:item.path,skipped_reason:"response_budget_exceeded"} : item
+        );
+        remaining=maxToolResponseBytes-1024-toolResponseBytes(toolResponse(envelope()));
+      }
+      if(remaining<8*1024 && base.shared_preview){
+        delete base.shared_preview;
+        base.preview_omitted="response_budget_exceeded";
+        remaining=maxToolResponseBytes-1024-toolResponseBytes(toolResponse(envelope()));
+      }
+      const budget=Math.max(0,maxToolResponseBytes-512-toolResponseBytes(toolResponse(envelope())));
+      const page=fittingPrefix(full.slice(offset),12000,budget);
+      const end=offset+page.length;
+      base.final_response=page;
+      base.next_offset=end<full.length?end:null;
+      if(wasLegacyTruncated) base.legacy_truncated=true;
+      base.truncated=Boolean(wasLegacyTruncated || end<full.length);
     }
-    return {phase:r.status==="running"?"starting":r.status,last_activity_at:r.ended??r.started,...metadata,job_id:id,thread_id:metadata?.thread_action==="new_ephemeral"?null:r.thread,status:r.status,mode:r.mode,elapsed_ms:(r.ended??Date.now())-r.started,...result};
+    return base;
   }
   list(limit:number,thread?:string,repo?:string){
     const projectless=Boolean(repo && isProjectlessRepo(repo));
     const root=repo && !projectless ? selectedProject(repo)?.path : undefined;
     if(repo && !root && !projectless) throw Error("UNKNOWN_REPO");
     const key=root ? directoryKey(root) : null;
-    return this.db.prepare("SELECT jobs.id AS job_id,CASE WHEN m.thread_action='new_ephemeral' THEN NULL ELSE thread END AS thread_id,m.repo,m.profile,m.thread_action,COALESCE(json_extract(result,'$.model_used'),m.model_used) AS model_used,mode,status,started,COALESCE(json_extract(result,'$.phase'),CASE WHEN status='running' THEN 'starting' ELSE status END) AS phase, COALESCE(ended,json_extract(result,'$.last_activity_at'),started) AS last_activity_at FROM jobs LEFT JOIN job_metadata m ON m.id=jobs.id WHERE (? IS NULL OR thread=?) AND (CASE WHEN ? THEN m.repo=? ELSE (? IS NULL OR project_root_key(root)=?) END) ORDER BY started DESC LIMIT ?").all(thread??null,thread??null,Number(projectless),PROJECTLESS_REPO,key,key,limit);
+    return this.db.prepare("SELECT jobs.id AS job_id,CASE WHEN m.thread_action='new_ephemeral' THEN NULL ELSE thread END AS thread_id,m.repo,m.profile,m.thread_action,m.title,COALESCE(json_extract(result,'$.model_used'),m.model_used) AS model_used,mode,status,started,COALESCE(json_extract(result,'$.phase'),CASE WHEN status='running' THEN 'starting' ELSE status END) AS phase, COALESCE(ended,json_extract(result,'$.last_activity_at'),started) AS last_activity_at FROM jobs LEFT JOIN job_metadata m ON m.id=jobs.id WHERE (? IS NULL OR thread=?) AND (CASE WHEN ? THEN m.repo=? ELSE (? IS NULL OR project_root_key(root)=?) END) ORDER BY started DESC LIMIT ?").all(thread??null,thread??null,Number(projectless),PROJECTLESS_REPO,key,key,limit);
   }
   private writers(root:string,id:string){
     return this.db.prepare(`SELECT j.id AS job_id,j.thread AS thread_id,COALESCE(m.title,'写任务') AS title,
@@ -218,11 +236,12 @@ export class Jobs {
         ...(fullAccess?[]:[{fp:signature([...fields,networkAccess]),flags:[networkAccess]}]),
         ...(networkAccess || fullAccess?[]:[{fp:signature(fields),flags:[]}])
       ]));
+      const compatibleSigs=compatible.map(({fp,flags})=>signature([fp,...signatureFields,...flags]));
       const old=(key?this.db.prepare("SELECT * FROM jobs WHERE idem=?").get(key):
-        this.db.prepare("SELECT * FROM jobs WHERE fingerprint IN (SELECT value FROM json_each(?)) AND mode='execute' AND started>? ORDER BY started DESC LIMIT 1")
-          .get(JSON.stringify(compatible.map(entry=>entry.fp)),start-120000)) as Row|undefined;
+        this.db.prepare("SELECT * FROM jobs WHERE fingerprint IN (SELECT value FROM json_each(?)) AND signature IN (SELECT value FROM json_each(?)) AND mode='execute' AND started>? ORDER BY started DESC LIMIT 1")
+          .get(JSON.stringify(compatible.map(entry=>entry.fp)),JSON.stringify(compatibleSigs),start-120000)) as Row|undefined;
       if(old){
-        if(old.mode!==mode || (key && !compatible.some(({fp,flags})=>old.signature===signature([fp,...signatureFields,...flags])))){
+        if(old.mode!==mode || (key && !compatibleSigs.includes(old.signature))){
           throw Error("IDEMPOTENCY_CONFLICT");
         }
         return this.readResult(old.id,input.wait_seconds??defaultWaitSeconds);
@@ -246,9 +265,19 @@ export class Jobs {
     this.live.set(id,{controller,done});
     return this.readResult(id,input.wait_seconds??defaultWaitSeconds);
   }
-  private safePreview(root:string,text:string,title?:string,projectless?:boolean){
-    if(projectless || isProjectlessDirectory(root) || !this.preview)return undefined;
-    try{return this.preview(root,text,title);}catch{return undefined;}
+  private safePreview(root:string,text:string,title?:string,projectless?:boolean,allowPreview?:boolean){
+    if(allowPreview===false || projectless || isProjectlessDirectory(root) || !this.preview)return undefined;
+    try{
+      const res=this.preview(root,text,title) as {preview?:unknown;skipped?:{path:string;skipped_reason:string}[]}|undefined;
+      if(!res)return undefined;
+      if(typeof res==="object" && ("preview" in res || "skipped" in res)){
+        return {
+          ...(res.preview ? {shared_preview:res.preview} : {}),
+          ...(res.skipped?.length ? {skipped_previews:res.skipped} : {})
+        };
+      }
+      return {shared_preview:res};
+    }catch{return undefined;}
   }
   private async perform(id:string,mode:"review"|"execute",input:Input,root:string,signal:AbortSignal,queue:ReturnType<typeof queuePolicy>){
     const {queueAllowed,queueEligible,skipped}=queue;
@@ -306,8 +335,8 @@ export class Jobs {
         try{
           const r=await this.run({...input,workspaceRoot:root,mode,thread_id:input.ephemeral?undefined:thread,claim,recordModel,recordTitle,parallelContext,activity,sideEffect:()=>{mutated=true;}},signal);
           thread=r.thread_id;
-          const shared_preview=this.safePreview(root,r.final_response,r.title,input.projectless);
-          out={turn_id:r.turn_id??turnId,final_response:r.final_response,truncated:r.truncated,title:r.title,model_used:r.model_used,attached_files:input.projectless && !isProjectlessDirectory(root) ? [] : attachments(root,r.final_response),...(shared_preview?{shared_preview}:{})};
+          const previewOut=this.safePreview(root,r.final_response,r.title,input.projectless,input.allow_preview);
+          out={turn_id:r.turn_id??turnId,final_response:r.final_response,truncated:r.truncated,title:r.title,model_used:r.model_used,attached_files:input.projectless && !isProjectlessDirectory(root) ? [] : attachments(root,r.final_response),...previewOut};
           status="completed";break;
         }catch(e){
           if(e instanceof ReviewError)thread=e.thread_id??thread;
@@ -354,8 +383,8 @@ export class Jobs {
     let status="completed",out:Record<string,unknown>;
     try{
       const result=await this.run.queue!.track(d,signal,(p,t)=>this.saveQueuePhase(id,d,p,t));
-      const shared_preview=this.safePreview(d.cwd,result.final_response,undefined,d.projectless);
-      out={...result,attached_files:d.projectless && !isProjectlessDirectory(d.cwd) ? [] : attachments(d.cwd,result.final_response),...(shared_preview?{shared_preview}:{})};
+      const previewOut=this.safePreview(d.cwd,result.final_response,undefined,d.projectless,d.allow_preview);
+      out={...result,attached_files:d.projectless && !isProjectlessDirectory(d.cwd) ? [] : attachments(d.cwd,result.final_response),...previewOut};
     }catch(error){
       // The next service process resumes this same read-only tracker.
       if(this.stopping && signal.aborted)return;

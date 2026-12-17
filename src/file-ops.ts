@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import path from "node:path";
 import {createHash,randomUUID} from "node:crypto";
 import {canonicalDiskPath,diskPathKey} from "./projects.js";
-import {maxToolResponseBytes,toolResponse,toolResponseBytes} from "./tool-response.js";
+import {escapedTextBytes,fittingPrefix,maxToolResponseBytes,toolResponse,toolResponseBytes} from "./tool-response.js";
 const maxBytes=5*1024*1024;
 const binaryExtensions=new Set(".pdf .png .jpg .jpeg .webp .gif .ico .xlsx .xls .docx .pptx .zip .7z .tar .gz .exe .dll .so .dylib .wasm .sqlite .db .mp3 .mp4 .mov .ttf .woff .woff2".split(" "));
 export function parts(s:string){
@@ -80,22 +80,6 @@ function decodeText(bytes:Buffer) {
   return bytes.toString("utf8");
 }
 const hash=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
-const emptyEscapedStringBytes=Buffer.byteLength(JSON.stringify(JSON.stringify("")));
-function escapedTextBytes(text:string){
-  return Buffer.byteLength(JSON.stringify(JSON.stringify(text)))-emptyEscapedStringBytes;
-}
-
-function fittingPrefix(text:string,maxChars:number,maxResponseBytes:number){
-  // Keep a Unicode surrogate pair together at the truncation boundary.
-  const prefix=(length:number)=>text.slice(0,length<text.length && /[\uD800-\uDBFF]/.test(text.charAt(length-1)) ? length-1 : length);
-  let low=0, high=Math.min(maxChars,text.length);
-  while(low<high){
-    const middle=Math.ceil((low+high)/2);
-    if(escapedTextBytes(prefix(middle))<=maxResponseBytes)low=middle;
-    else high=middle-1;
-  }
-  return prefix(low);
-}
 
 export interface ReadOptions {relative_path:string;start_line?:number;end_line?:number;search_query?:string;context_lines?:number;with_line_numbers?:boolean;max_chars?:number}
 export function readFile(root:string,o:ReadOptions){
@@ -110,18 +94,23 @@ export function readFile(root:string,o:ReadOptions){
   });
   const lines=decodeText(bytes).split(/\r\n|\r|\n/);
   if(lines.at(-1)==="")lines.pop();
-  const start=o.start_line??1, end=o.end_line??(start+299);
-  if(end<start||end-start>=500)throw Error("invalid_range");
+  const start=o.start_line??1;
   const indices=new Set<number>(), q=o.search_query?.toLowerCase();
   let matches=0, nextMatch:number|undefined;
   if(q){
+    if(o.end_line!==undefined && (o.end_line<start || o.end_line-start>=500))throw Error("invalid_range");
+    const searchEnd=o.end_line!==undefined ? Math.min(o.end_line,lines.length) : lines.length;
     const context=o.context_lines??5;
-    for(let i=start;i<=lines.length;i++)if(lines[i-1].toLowerCase().includes(q)){
+    for(let i=start;i<=searchEnd;i++)if(lines[i-1].toLowerCase().includes(q)){
       if(matches===10){nextMatch=i;break;}
       matches++;
-      for(let j=Math.max(start,i-context);j<=Math.min(lines.length,i+context);j++)indices.add(j);
+      for(let j=Math.max(start,i-context);j<=Math.min(searchEnd,i+context);j++)indices.add(j);
     }
-  }else for(let i=start;i<=Math.min(end,lines.length);i++)indices.add(i);
+  }else{
+    const end=o.end_line??(start+299);
+    if(end<start||end-start>=500)throw Error("invalid_range");
+    for(let i=start;i<=Math.min(end,lines.length);i++)indices.add(i);
+  }
 
   const metadata={path:o.relative_path,size_bytes:bytes.length,sha256:hash(bytes),total_lines:lines.length,mode:q?"search":"range",
     match_count:q?matches:undefined};

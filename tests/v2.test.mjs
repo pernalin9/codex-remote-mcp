@@ -352,6 +352,12 @@ test("read pages distinguish range boundaries, content truncation and search hit
   assert.deepEqual(page(read(search("missing"))),{
     content:"",returned_range:null,truncated:false,has_more:false,next_start_line:null
   });
+  assert.deepEqual(page(read({start_line:1,end_line:2,search_query:"delta",context_lines:0})),{
+    content:"",returned_range:null,truncated:false,has_more:false,next_start_line:null
+  });
+  assert.deepEqual(page(read({start_line:1,end_line:2,search_query:"beta",context_lines:5})),{
+    content:"alpha\nbeta",returned_range:[1,2],truncated:false,has_more:false,next_start_line:null
+  });
   fs.writeFileSync(path.join(root,relative_path),Array(11).fill("hit").join("\n")+"\ncontext");
   const first=read({search_query:"hit",context_lines:1});
   assert.equal(first.match_count,10);
@@ -760,6 +766,7 @@ test("outline passes the app-server cursor and full history preserves the offset
   assert.equal(offset,null);
   assert.equal(pages.join(""),"🌱".repeat(180)+"progress"+"A".repeat(8000)+"\n\n"+"🌱".repeat(3400));
   assert.equal(pages[2],"A".repeat(8000)+"\n\n");
+  assert.equal(full.messages.find(m=>m.text==="progress")?.phase,"commentary");
 });
 
 async function mcpFixture(f,review,start=async()=>({}),ops,full=true,updater,manage={},getProject=async()=>({})){
@@ -836,6 +843,7 @@ test("MCP result lookup and filtered lists share a read-only tool; thread action
   const job=await call("codex_review",{repo:"Target",prompt:"test"});
   assert.equal((await call("codex_get_result",{job_id:job.job_id})).final_response,"ok");
   assert.equal((await call("codex_get_result",{}))[0].job_id,job.job_id);
+  assert.equal("title" in (await call("codex_get_result",{}))[0],true);
   assert.deepEqual(await call("codex_get_result",{repo:"Fallback"}),[]);
   assert.deepEqual(await call("codex_get_result",{thread_id:randomUUID()}),[]);
   assert.equal((await call("codex_get_result",{repo:"alias",thread_id:threadId,limit:1})).length,1);
@@ -1318,6 +1326,8 @@ test("old writer index migrates and both claim and turn/start see the other writ
   const result=await jobs.submit("execute",args);
   assert.equal(result.title,"[Gem] new work",JSON.stringify(result));
   assert.equal((await jobs.submit("execute",args)).job_id,result.job_id);
+  const diffProfile=await jobs.submit("execute",{repo:"Target",prompt:"new work",allow_parallel:true,profile:"review",wait_seconds:5});
+  assert.notEqual(diffProfile.job_id,result.job_id);
   await assert.rejects(jobs.submit("execute",{...args,allow_parallel:false}),/IDEMPOTENCY_CONFLICT/);
   const text=fs.readFileSync(f.log,"utf8").trim().split("\n").map(line=>JSON.parse(line)).find(r=>r.method==="turn/start").params.input[0].text;
   assert.match(text,/^new work[\s\S]*用户已明确授权并发[\s\S]*原任务[\s\S]*避免覆盖/);

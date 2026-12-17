@@ -33,6 +33,8 @@ export interface Review {
   workspaceRoot?:string;
   boundThreadRoot?:boolean;
   projectless?:boolean;
+  allow_preview?:boolean;
+  include_marker_hints?:boolean;
   imageIdentity?:ImageIdentity[];
   claim?:(cwd:string,thread?:string)=>void;
   parallelContext?:()=>string;
