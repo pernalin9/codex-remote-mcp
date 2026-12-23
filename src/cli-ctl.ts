@@ -3,10 +3,10 @@ import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync } from 
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { bridgeHealth, callInstance, clearInstanceRecord, readInstance, verifiedInstance } from "./instance.js";
+import { bridgeHealth, callInstance, clearInstanceRecord, readInstance, verifiedInstance, waitInstanceJob } from "./instance.js";
 import { bridgeChildEnv, bridgePort, dataDirectory, dataDirectoryLocked, loadBridgeEnv, lockDataDirectory, projectRoot } from "./runtime.js";
 
-const usage="npm run ctl -- start|stop|restart|status|logs [--lines|-n N]|copy-code <connection-id>|clear-views";
+const usage="npm run ctl -- start|stop|restart|status|logs [--lines|-n N]|copy-code <connection-id>|clear-views|wait <job-id> [--timeout|-t N]";
 const logNames=["service.log","service-error.log"];
 
 async function waitFor<T>(ms:number,check:()=>Promise<T|undefined>|T|undefined) {
@@ -216,12 +216,45 @@ async function clearViews(data:string) {
   }finally{release();}
 }
 
+const uuidPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseWaitOptions(options:string[]) {
+  if(!options.length || !uuidPattern.test(options[0]))throw new Error(usage);
+  const jobId=options[0].toLowerCase();
+  const rest=options.slice(1);
+  let timeoutSeconds=1800;
+  if(rest.length){
+    if(rest.length!==2 || !["--timeout","-t"].includes(rest[0]) || !/^\d+$/.test(rest[1]))throw new Error(usage);
+    timeoutSeconds=Number(rest[1]);
+    if(!Number.isInteger(timeoutSeconds) || timeoutSeconds<1 || timeoutSeconds>3600)throw new Error(usage);
+  }
+  return {jobId,timeoutSeconds};
+}
+
+async function waitJob(data:string,options:string[]) {
+  const {jobId,timeoutSeconds}=parseWaitOptions(options);
+  const active=await verifiedInstance(data);
+  if(active?.state!=="ready")throw new Error("The running bridge could not be verified. Run npm run ctl -- status.");
+  const ac=new AbortController();
+  const abort=()=>ac.abort();
+  process.on("SIGINT",abort);
+  process.on("SIGTERM",abort);
+  try{
+    const result=await waitInstanceJob(data,active.entry,jobId,timeoutSeconds,ac.signal);
+    console.log(result);
+  }finally{
+    process.off("SIGINT",abort);
+    process.off("SIGTERM",abort);
+  }
+}
+
 try {
   const [action,...options]=process.argv.slice(2);
   const from=action==="restart" && options[0]==="--bridge-from";
-  if(!["start","stop","restart","status","logs","copy-code","clear-views"].includes(action) ||
-    (options.length && action!=="logs" && action!=="copy-code" && !from))throw new Error(usage);
+  if(!["start","stop","restart","status","logs","copy-code","clear-views","wait"].includes(action) ||
+    (options.length && action!=="logs" && action!=="copy-code" && action!=="wait" && !from))throw new Error(usage);
   if(action==="copy-code" && (options.length!==1 || !/^[a-f0-9]{12}$/i.test(options[0])))throw new Error(usage);
+  if(action==="wait")parseWaitOptions(options);
   loadBridgeEnv();
   const data=dataDirectory(),port=bridgePort();
   if(action==="start")await start(data,port);
@@ -240,6 +273,7 @@ try {
   if(action==="logs")logs(data,options);
   if(action==="copy-code")await copyApprovalCode(data,options[0].toUpperCase());
   if(action==="clear-views")await clearViews(data);
+  if(action==="wait")await waitJob(data,options);
 }catch(error){
   console.error(error instanceof Error ? error.message : "Bridge control failed.");
   process.exitCode=1;

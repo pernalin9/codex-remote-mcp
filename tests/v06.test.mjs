@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { promisify } from "node:util";
 import { configuredBridge } from "./config-fixture.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const issuer = "https://codex-v06.example";
 
 async function startServer(app, t) {
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   return "http://127.0.0.1:" + server.address().port;
 }
 
@@ -99,6 +103,13 @@ test("mode-sliced workflow rules preserve unmarked text and slice chat/task/loca
   assert.ok(readWorkflowRules("chat").text.includes("Chat 模式"));
   assert.ok(readWorkflowRules("task").text.includes("Task 模式"));
   assert.ok(readWorkflowRules("local").text.includes("Local Harness 模式"));
+  assert.ok(readWorkflowRules("local").text.includes("后台等待与自动唤醒"));
+  assert.ok(readWorkflowRules("local").text.includes("runtime.ctl_script"));
+  assert.ok(!readWorkflowRules("local").text.includes("只简报状态与 `job_id`"));
+  for (const remoteMode of ["chat", "task"]) {
+    assert.ok(readWorkflowRules(remoteMode).text.includes("只简报状态与 `job_id`"));
+    assert.ok(!readWorkflowRules(remoteMode).text.includes("runtime.ctl_script"));
+  }
 });
 
 test("redactLogPath strips view IDs, file indices, and upload tokens", async () => {
@@ -127,6 +138,7 @@ test("OAuth accepts RFC 8252 loopback redirect URIs and rejects arbitrary origin
   const token = await oauthToken(origin, app.locals.issueApprovalCode, "http://127.0.0.1:43210/callback");
   const start = await rpcCall(origin, token, "tools/call", { name: "codex_start", arguments: { repo: "pic", mode: "local" } });
   assert.equal(start.structuredContent.mode, "local");
+  assert.equal(start.structuredContent.runtime.ctl_script, undefined);
 
   // Per-request cookie isolation & 5-minute approval code copy
   const reg2 = await (await postJson(origin + "/oauth/register", { redirect_uris: ["http://localhost:8080/cb"], token_endpoint_auth_method: "none" })).json();
@@ -430,10 +442,104 @@ test("private pipe /mcp/local exposes trimmed 8-tool local set and is unreachabl
 
   const started = await pipeRpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "codex_start", arguments: { repo: "pic" } } });
   assert.equal(started.body.result.structuredContent.mode, "local");
+  assert.ok(started.body.result.structuredContent.runtime.ctl_script.endsWith(path.join("dist", "cli-ctl.js")));
   const project = await pipeRpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "codex_get_project", arguments: { repo: "pic" } } });
   assert.equal(JSON.parse(project.body.result.content[0].text).name, "Picsort");
   const localReview = await pipeRpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "codex_review", arguments: { repo: "pic", prompt: "local check" } } });
   const localOut = JSON.parse(localReview.body.result.content[0].text);
   assert.equal(localOut.shared_preview, undefined);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media_views").get().n, 0);
+});
+
+test("private control /jobs/:id/wait and cli-ctl wait block until completion, handle timeout and errors", async t => {
+  const fixture = configuredBridge(t);
+  const [{ createApp }, { createStart, createGetProject }, { threadManagement }, { publishInstance, readInstance, controlAddress, waitInstanceJob }, { lockDataDirectory }] = await Promise.all([
+    fixture("mcp"), fixture("start"), fixture("thread-management"), fixture("instance"), fixture("runtime")
+  ]);
+  const db = new DatabaseSync(":memory:");
+  let gate = Promise.withResolvers();
+  const app = createApp(db, issuer, async (input) => {
+    input.activity?.("commandExecution", "turn-1", { note: "working..." });
+    await gate.promise;
+    return { thread_id: "t1", turn_id: "turn-1", model_used: "gpt-test", final_response: "final answer body", truncated: false };
+  }, createStart(process.execPath), createGetProject(process.execPath), threadManagement(process.execPath));
+  const origin = await startServer(app, t);
+
+  const dataDir = fs.mkdtempSync(path.join(path.dirname(new URL("./v06.test.mjs", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "wait-"));
+  const releaseLock = lockDataDirectory(dataDir);
+  const unpublish = await publishInstance(dataDir, 19998, app.locals.issueApprovalCode, () => {}, {
+    clearViews: app.locals.clearMediaViews,
+    handleLocalMcp: app.locals.handleLocalMcp,
+    waitJob: (id, timeoutMs, signal) => app.locals.jobs.wait(id, timeoutMs, signal)
+  });
+  t.after(async () => {
+    gate.resolve();
+    await unpublish();
+    await app.locals.jobs.shutdown();
+    releaseLock();
+    db.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const submitted = await app.locals.jobs.submit("review", { repo: "pic", prompt: "slow check", wait_seconds: 0 });
+  assert.equal(submitted.status, "running");
+  const jobId = submitted.job_id;
+
+  // Public TCP HTTP must not expose /jobs/:id/wait
+  assert.equal((await fetch(origin + `/jobs/${jobId}/wait`)).status, 404);
+
+  const inst = readInstance(dataDir);
+
+  // Unknown job -> 404 UNKNOWN_JOB
+  await assert.rejects(
+    () => waitInstanceJob(dataDir, inst, "00000000-0000-4000-8000-000000000000", 5),
+    /UNKNOWN_JOB/
+  );
+
+  // Invalid timeout -> 400
+  const badTimeout = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      socketPath: controlAddress(dataDir, inst.token),
+      path: `/jobs/${jobId}/wait?timeout=0`,
+      method: "GET",
+      headers: { authorization: inst.token }
+    }, res => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(badTimeout, 400);
+
+  // Timeout while still running returns status="running", timed_out=true
+  const timedOutRaw = await waitInstanceJob(dataDir, inst, jobId, 1);
+  const timedOut = JSON.parse(timedOutRaw);
+  assert.equal(timedOut.job_id, jobId);
+  assert.equal(timedOut.status, "running");
+  assert.equal(timedOut.timed_out, true);
+  assert.equal(timedOut.latest_note, "working...");
+
+  // End-to-end real CLI `node dist/cli-ctl.js wait <job_id>` wakes up as soon as job finishes
+  const ctlScript = path.resolve(path.dirname(new URL("./v06.test.mjs", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "dist", "cli-ctl.js");
+  const cliPromise = execFileAsync(process.execPath, [ctlScript, "wait", jobId, "--timeout", "30"], {
+    env: { ...process.env, CODEX_BRIDGE_DATA_DIR: dataDir },
+    windowsHide: true
+  });
+  setTimeout(() => gate.resolve(), 120);
+  const { stdout } = await cliPromise;
+  const completed = JSON.parse(stdout.trim());
+  assert.equal(completed.job_id, jobId);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.timed_out, false);
+  assert.equal(completed.response_chars, "final answer body".length);
+  assert.equal(completed.final_response, undefined);
+
+  // Already-completed job returns immediately
+  const immediate = JSON.parse(await waitInstanceJob(dataDir, inst, jobId, 30));
+  assert.equal(immediate.status, "completed");
+  assert.equal(immediate.timed_out, false);
+
+  // Invalid UUID argument fails with non-zero exit code
+  await assert.rejects(() => execFileAsync(process.execPath, [ctlScript, "wait", "not-a-uuid"], {
+    env: { ...process.env, CODEX_BRIDGE_DATA_DIR: dataDir },
+    windowsHide: true
+  }));
 });

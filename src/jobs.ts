@@ -90,6 +90,54 @@ export class Jobs {
   get(id:string,wait=0,offset=0){
     return this.readResult(id,wait,offset,true);
   }
+  async wait(id:string,timeoutMs=1800_000,signal?:AbortSignal){
+    this.row(id);
+    const task=this.live.get(id);
+    let timedOut=false;
+    if(task && timeoutMs>0){
+      const timer=new AbortController();
+      const abortSignal=signal ? AbortSignal.any([timer.signal,signal]) : timer.signal;
+      try{
+        const outcome=await Promise.race([
+          task.done.then(()=>"done" as const),
+          delay(timeoutMs,"timeout" as const,{signal:abortSignal})
+        ]);
+        timedOut=outcome==="timeout";
+      }catch(err){
+        if(signal?.aborted)throw err;
+      }finally{timer.abort();}
+    }
+    const r=this.row(id);
+    const metadata=this.db.prepare("SELECT repo,profile,thread_action,model_used,title FROM job_metadata WHERE id=?").get(id) as
+      {repo:string|null;profile:string|null;thread_action:string|null;model_used:string|null;title:string|null}|undefined;
+    const result=JSON.parse(r.result) as Record<string,unknown>;
+    const running=r.status==="running";
+    const responseChars=typeof result.final_response==="string" ? result.final_response.length : undefined;
+    return {
+      job_id:id,
+      status:r.status,
+      phase:running ? (typeof result.phase==="string" ? result.phase : "starting") : r.status,
+      mode:r.mode,
+      repo:metadata?.repo ?? null,
+      profile:metadata?.profile ?? null,
+      thread_id:metadata?.thread_action==="new_ephemeral" ? null : r.thread,
+      title:(typeof result.title==="string" ? result.title : metadata?.title) ?? null,
+      model_used:(typeof result.model_used==="string" ? result.model_used : metadata?.model_used) ?? null,
+      elapsed_ms:(r.ended ?? Date.now())-r.started,
+      ...(typeof result.turn_id==="string" ? {turn_id:result.turn_id} : {}),
+      ...(responseChars!==undefined ? {response_chars:responseChars} : {}),
+      ...(typeof result.error_code==="string" ? {error_code:result.error_code} : {}),
+      ...(typeof result.error==="string" ? {error:result.error} : {}),
+      ...(typeof result.action_required==="string" ? {action_required:result.action_required} : {}),
+      ...(typeof result.hint==="string" ? {hint:result.hint} : {}),
+      ...(Array.isArray(result.running_writers) ? {running_writers:result.running_writers} : {}),
+      ...(Array.isArray(result.queue_skipped_by) ? {queue_skipped_by:result.queue_skipped_by} : {}),
+      ...(typeof result.auto_review_status==="string" ? {auto_review_status:result.auto_review_status} : {}),
+      ...(running && typeof result.latest_note==="string" ? {latest_note:result.latest_note} : {}),
+      ...(running && this.stopping ? {bridge_stopping:true} : {}),
+      timed_out:running && timedOut
+    };
+  }
   private async readResult(id:string,wait:number,offset=0,poll=false){
     const task=this.live.get(id);
     if(task && wait>0){const timer=new AbortController();try{await Promise.race([task.done,delay(wait*1000,undefined,{signal:timer.signal})]);}finally{timer.abort();}}

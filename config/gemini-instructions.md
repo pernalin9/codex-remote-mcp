@@ -38,8 +38,11 @@
 
 ## 轮询与异常
 
-- 预计耗时较长的任务可先 `wait_seconds=0` 取 `job_id` 再用 `codex_get_result(job_id=...)` 串行轮询，未返回 `latest_note` 时沿用上次进度；有 `next_offset` 时沿用同一 `job_id` 续读。`QUOTA_EXCEEDED`、`AUTH_ERROR`、`STOP_AND_ASK_USER` 或 `RATE_LIMITED` 时立即停止派发并汇报；`interrupted` 提示核对仓库现状。
-- 任务未到终态（如 `running`）或 `next_offset` 尚有未读内容时，只简报状态与 `job_id`。`latest_note` 仅供了解进度，读完终态结果后再给出结论和方案。
+<!-- @mode: chat,task -->
+- 预计耗时较长的任务可先 `wait_seconds=0` 取 `job_id` 再用 `codex_get_result(job_id=...)` 串行轮询，未返回 `latest_note` 时沿用上次进度。
+- 任务未到终态（如 `running`）或 `next_offset` 尚有未读内容时，只简报状态与 `job_id`。`latest_note` 仅供了解进度。
+<!-- @mode: end -->
+- 有 `next_offset` 时沿用同一 `job_id` 续读，读完终态结果后再给出结论和方案。`QUOTA_EXCEEDED`、`AUTH_ERROR`、`STOP_AND_ASK_USER` 或 `RATE_LIMITED` 时立即停止派发并汇报；`interrupted` 提示核对仓库现状。
 - 终态返回 `auto_review_status` 为 `denied` 或 `timedOut` 时，核对受限操作是否影响任务验收，不直接等同于任务失败。
 <!-- @mode: chat,task -->
 - 单文件阅读与行内搜索用 `repo_read_file`，跨文件检索与多文件调用链直接派 `codex_review(ephemeral=true, profile="probe")`。
@@ -73,4 +76,5 @@
 
 - **本地工具优先**：当前已直接运行在本地开发环境中。若本机已有目标仓库工作区，代码读写、目录搜索、看图读 PDF 与常规终端命令直接使用宿主自有本地工具，无需调用 `repo_*` 远程代理工具（仅在异地远程连入且本机无该仓库副本时按需使用）。
 - **聚焦专家协作**：将本服务用作异构双模型协作桥——需要独立第二视角核查架构/代码事实时调用 `codex_review`（`review` / `deep_review`），需要委派独立模块实施或与 Codex 桌面端同线程接力时调用 `codex_execute` 与 `codex_get_project(repo, thread_id)`。
+- **后台等待与自动唤醒**：发起任务后若返回 `status="running"`，不要反复循环调 `codex_get_result` 轮询，也不要直接停下来等用户催促。若 `codex_start` 返回了 `runtime.ctl_script` 且当前宿主支持后台命令完成自动唤醒，优先在后台运行 `node "<ctl_script>" wait <job_id>` 并结束本轮等待唤醒；被唤醒后再调一次 `codex_get_result(job_id=..., wait_seconds=0)` 读取完整结果（若返回 `timed_out: true` 可继续后台等待）。仅当宿主不支持后台唤醒时，再用 `codex_get_result(job_id=..., wait_seconds=50)` 串行续查至终态。
 <!-- @mode: end -->

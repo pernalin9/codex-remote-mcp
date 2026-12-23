@@ -99,7 +99,7 @@ export function createApp(db: DatabaseSync, base: string, review: Reviewer, star
       annotations:{title:"开始 Codex 协作",readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}
     },async(input,extra)=>{
       try {
-        const result=await start(input,extra.signal);
+        const result=await start(input,extra.signal,localOnly);
         const response={structuredContent:result,content:[{type:"text" as const,text:JSON.stringify(result)}]};
         if (Buffer.byteLength(JSON.stringify(response),"utf8")>126*1024) throw new Error("START_RESPONSE_TOO_LARGE");
         return response;

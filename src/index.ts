@@ -96,7 +96,8 @@ try {
       if(!address || typeof address==="string")throw new Error("Missing loopback listener.");
       unpublish=await publishInstance(data,address.port,app.locals.issueApprovalCode,shutdown,{
         clearViews:app.locals.clearMediaViews,
-        handleLocalMcp:app.locals.handleLocalMcp
+        handleLocalMcp:app.locals.handleLocalMcp,
+        waitJob:(id,timeoutMs,signal)=>app.locals.jobs.wait(id,timeoutMs,signal)
       });
       console.info("Listening at 127.0.0.1:"+address.port);
       if(ops)updater?.start(app.locals.jobs,ops);

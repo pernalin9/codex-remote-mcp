@@ -4,6 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { profiles, rules, type RuleMode } from "./config.js";
+import { projectRoot } from "./runtime.js";
 import { directoryKey, exposedDirectory, isProjectlessDirectory, isProjectlessRepo, PROJECTLESS_REPO, projectCatalog, projectlessWorkspaceRoot, repoLabel, resolveProjectPath, wslPathVariants } from "./projects.js";
 import { withAppServer, type Rpc } from "./stdio.js";
 import type { GetAccountResponse } from "./generated/app-server-schema/v2/GetAccountResponse";
@@ -196,7 +197,7 @@ export function createGetProject(executable:string) {
 }
 export type ProjectTool = ReturnType<typeof createGetProject>;
 export function createStart(executable:string,readNotices:(mode?:RuleMode)=>{code:string;message:string}[]=()=>[]) {
-  return async (input:StartInput,signal?:AbortSignal) => {
+  return async (input:StartInput,signal?:AbortSignal,localOnly=false) => {
     const catalog=projectCatalog();
     const {projects,byName,warning}=catalog;
     const projectless=input.repo!==undefined && isProjectlessRepo(input.repo,catalog);
@@ -214,7 +215,8 @@ export function createStart(executable:string,readNotices:(mode?:RuleMode)=>{cod
       recent_threads:[] as Summary[],
       runtime:{
         cli_version:null as string|null,app_server:"unavailable",
-        account:null as {type:string;plan?:string}|null
+        account:null as {type:string;plan?:string}|null,
+        ...(localOnly ? {ctl_script:path.join(projectRoot,"dist","cli-ctl.js")} : {})
       },
       warnings:(warning ? [warning] : []) as string[]
     };

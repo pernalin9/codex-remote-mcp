@@ -49,6 +49,7 @@ export function clearInstanceRecord(data:string) {
 export interface InstanceExtras {
   clearViews?: () => number;
   handleLocalMcp?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+  waitJob?: (jobId: string, timeoutMs: number, signal: AbortSignal) => Promise<unknown>;
 }
 
 export async function publishInstance(data:string,port:number,issueApprovalCode:(requestId:string)=>string|undefined,stop:()=>void,extras?:InstanceExtras) {
@@ -65,6 +66,7 @@ export async function publishInstance(data:string,port:number,issueApprovalCode:
       return;
     }
     const approval=req.method==="POST" && /^\/approval-code\/([A-F0-9]{12})$/.exec(req.url??"");
+    const waitJob=req.method==="GET" && /^\/jobs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/wait(?:\?([^#]*))?$/i.exec(req.url??"");
     if(req.method==="GET" && req.url==="/status"){
       res.end(JSON.stringify({pid:instance.pid,port,state}));
     }else if(approval && state==="ready"){
@@ -74,6 +76,31 @@ export async function publishInstance(data:string,port:number,issueApprovalCode:
     }else if(req.method==="POST" && req.url==="/clear-views" && state==="ready"){
       const cleared=extras?.clearViews?.() ?? 0;
       res.end(JSON.stringify({cleared}));
+    }else if(waitJob && state==="ready" && extras?.waitJob){
+      let timeoutSeconds=1800;
+      if(waitJob[2]!==undefined){
+        const params=new URLSearchParams(waitJob[2]);
+        const raw=params.get("timeout");
+        if(raw!==null){
+          const parsed=Number(raw);
+          if(!/^\d+$/.test(raw) || parsed<1 || parsed>3600){
+            res.writeHead(400,{"content-type":"application/json"}).end(JSON.stringify({error:"INVALID_TIMEOUT"}));
+            return;
+          }
+          timeoutSeconds=parsed;
+        }
+      }
+      const ac=new AbortController();
+      res.on("close",()=>{if(!res.writableEnded)ac.abort();});
+      void extras.waitJob(waitJob[1].toLowerCase(),timeoutSeconds*1000,ac.signal).then(result=>{
+        if(!res.writableEnded && !res.destroyed){
+          res.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify(result));
+        }
+      },error=>{
+        if(ac.signal.aborted || res.writableEnded || res.destroyed)return;
+        const unknown=error instanceof Error && error.message==="UNKNOWN_JOB";
+        res.writeHead(unknown?404:500,{"content-type":"application/json"}).end(JSON.stringify({error:unknown?"UNKNOWN_JOB":"WAIT_FAILED"}));
+      });
     }else if(req.url==="/mcp/local" && state==="ready" && extras?.handleLocalMcp){
       if(req.method==="GET"){res.writeHead(405,{Allow:"POST"}).end();return;}
       if(req.method==="POST"){void extras.handleLocalMcp(req,res);return;}
@@ -84,6 +111,8 @@ export async function publishInstance(data:string,port:number,issueApprovalCode:
       res.end("",()=>{if(initiate)stop();});
     }else res.writeHead(404).end();
   });
+  control.headersTimeout=15_000;
+  control.requestTimeout=0;
   const release=async()=>{
     if(control.listening){
       const closed=new Promise<void>(resolve=>control.close(()=>resolve()));
@@ -131,6 +160,42 @@ export function callInstance(data:string,instance:Instance,operation:"status"|"s
       });
     });
     req.on("error",fail);
+    req.end();
+  });
+}
+
+export function waitInstanceJob(data:string,instance:Instance,jobId:string,timeoutSeconds=1800,signal?:AbortSignal) {
+  const deadline=new AbortController();
+  const timer=setTimeout(()=>deadline.abort(),(timeoutSeconds+15)*1000);
+  timer.unref();
+  const combined=signal ? AbortSignal.any([signal,deadline.signal]) : deadline.signal;
+  return new Promise<string>((resolve,reject)=>{
+    const finish=(fn:()=>void)=>{clearTimeout(timer);fn();};
+    const fail=(message:string)=>finish(()=>reject(new Error(message)));
+    const req=request({
+      socketPath:controlAddress(data,instance.token),
+      path:"/jobs/"+encodeURIComponent(jobId)+"/wait?timeout="+timeoutSeconds,
+      method:"GET",
+      headers:{authorization:instance.token},
+      signal:combined
+    },res=>{
+      let text="";
+      res.setEncoding("utf8");
+      res.on("error",()=>fail("Bridge connection closed while waiting for job "+jobId+"."));
+      res.on("data",chunk=>{
+        text+=chunk;
+        if(text.length>65536){res.destroy();fail("Bridge wait response exceeded size limit.");}
+      });
+      res.on("end",()=>{
+        if(res.statusCode===200)finish(()=>resolve(text));
+        else if(res.statusCode===404)fail("UNKNOWN_JOB: Job "+jobId+" was not found.");
+        else fail("Bridge wait request failed (HTTP "+(res.statusCode??"unknown")+").");
+      });
+    });
+    req.on("error",()=>{
+      if(signal?.aborted)fail("Wait aborted.");
+      else fail("Bridge connection closed while waiting for job "+jobId+".");
+    });
     req.end();
   });
 }
